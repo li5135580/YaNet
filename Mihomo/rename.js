@@ -1,25 +1,28 @@
 /**
- * Ultimate Sub-Store Rename Script（增强版，支持URL编码国旗）
- *功能： * 1. 自动识别地区（中/英/关键词 + URL编码国旗） * 2. 自动提取IP前三段 / 域名简化 * 3. 自动识别协议类型（Vision / Reality / WS / gRPC / TCP） * 4. 自动过滤信息节点 * 5. 输出统一格式：
- * 输出格式：
- *    *    🇯🇵 自建| 123.45 | Vision-gRPC
+ * Ultimate Sub-Store Rename Script（增强版，支持URL编码国旗 + IP.SB 自动查归属地替换 # 与首个 - 之间内容）
+ * 功能：
+ * 1. 自动识别地区（中/英/关键词 + URL编码国旗）
+ * 2. 自动提取IP前两段 / 域名简化
+ * 3. 自动识别协议类型（Vision / Reality / WS / gRPC / TCP）
+ * 4. 自动过滤信息节点
+ * 5. 自动通过 IP.SB 查询节点 IP 归属地，并将 "#"（及后续内容）到第一个 "-" 之间的段替换为小写地区代码（如 jp）
+ * 6. 输出统一格式：🇯🇵 自建| 123.45 | Vision-gRPC
  */
 
-function operator(proxies = []) {
+async function operator(proxies = []) {
   // ==================== 基础工具函数 ====================
 
-  // 安全取字段
   const get = (obj, keys) => {
     for (const k of keys) {
-      if (obj[k]) return String(obj[k]);
+      if (obj && obj[k] !== undefined && obj[k] !== null && obj[k] !== "") {
+        return String(obj[k]);
+      }
     }
     return "";
   };
 
-  // 转小写
   const lower = (v) => String(v || "").toLowerCase();
 
-  // URL解码
   const decodeURIComponentSafe = (str) => {
     try {
       return decodeURIComponent(str);
@@ -27,6 +30,8 @@ function operator(proxies = []) {
       return str;
     }
   };
+
+  const isIPv4 = (str) => /^\d{1,3}(\.\d{1,3}){3}$/.test(String(str || "").trim());
 
   // ==================== 信息节点过滤 ====================
 
@@ -45,7 +50,6 @@ function operator(proxies = []) {
     ["其他", "🌍"]
   ]);
 
-  // 国旗emoji到地区的映射
   const EMOJI_TO_REGION = new Map([
     ["🇭🇰", "香港"],
     ["🇯🇵", "日本"],
@@ -54,6 +58,16 @@ function operator(proxies = []) {
     ["🇸🇬", "新加坡"],
     ["🇺🇸", "美国"],
     ["🇬🇧", "英国"]
+  ]);
+
+  const CODE_TO_REGION = new Map([
+    ["HK", "香港"],
+    ["JP", "日本"],
+    ["KR", "韩国"],
+    ["TW", "台湾"],
+    ["SG", "新加坡"],
+    ["US", "美国"],
+    ["GB", "英国"]
   ]);
 
   // ==================== 地区识别规则 ====================
@@ -68,10 +82,71 @@ function operator(proxies = []) {
     { region: "英国", patterns: [/united.?kingdom|\buk\b|英国/i] }
   ];
 
+  // ==================== IP.SB 归属地查询（带缓存与超时） ====================
+
+  const ipRegionCache = new Map();
+
+  const queryIpSbRegionCode = async (ip) => {
+    const cleanIp = String(ip || "").trim();
+    if (!isIPv4(cleanIp)) return "";
+
+    if (ipRegionCache.has(cleanIp)) {
+      return ipRegionCache.get(cleanIp);
+    }
+
+    if (typeof fetch !== "function") {
+      return "";
+    }
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+
+    try {
+      const resp = await fetch(`https://api.ip.sb/geoip/${encodeURIComponent(cleanIp)}`, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 Sub-Store"
+        },
+        signal: controller ? controller.signal : undefined
+      });
+      if (!resp.ok) {
+        ipRegionCache.set(cleanIp, "");
+        return "";
+      }
+      const data = await resp.json();
+      const code = lower(data && (data.country_code || data.country_code_iso3 || ""));
+      ipRegionCache.set(cleanIp, code);
+      return code;
+    } catch (e) {
+      ipRegionCache.set(cleanIp, "");
+      return "";
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  /**
+   * 将字符串中 "#" 到第一个 "-" 之间的内容替换为指定地区代码
+   * 若字符串中没有 "#"，则在末尾追加 "#<code>-"
+   * 若 "#" 后没有 "-"，则替换为 "#<code>"
+   */
+  const replaceHashBeforeFirstDash = (str, regionCode) => {
+    if (!regionCode) return str;
+    const text = String(str || "");
+    const hashIdx = text.indexOf("#");
+    if (hashIdx === -1) {
+      return `${text}#${regionCode}`;
+    }
+    const afterHash = text.slice(hashIdx + 1);
+    const dashIdx = afterHash.indexOf("-");
+    if (dashIdx === -1) {
+      return `${text.slice(0, hashIdx + 1)}${regionCode}`;
+    }
+    return `${text.slice(0, hashIdx + 1)}${regionCode}${afterHash.slice(dashIdx)}`;
+  };
+
   // ==================== 地区识别函数 ====================
 
-  const detectRegion = (text) => {
-    // 首先检查是否包含国旗emoji
+  const detectRegion = (text, ipCountryCode = "") => {
     const emojiMatch = text.match(/[\uD83C][\uDDE6-\uDDFF][\uD83C][\uDDE6-\uDDFF]/g);
     if (emojiMatch) {
       for (const emoji of emojiMatch) {
@@ -81,12 +156,17 @@ function operator(proxies = []) {
       }
     }
 
-    // 然后按常规模式匹配
     for (const { region, patterns } of REGION_PATTERNS) {
       if (patterns.some(pattern => pattern.test(text))) {
         return region;
       }
     }
+
+    const upperCode = String(ipCountryCode || "").toUpperCase();
+    if (upperCode && CODE_TO_REGION.has(upperCode)) {
+      return CODE_TO_REGION.get(upperCode);
+    }
+
     return "其他";
   };
 
@@ -94,19 +174,16 @@ function operator(proxies = []) {
 
   const DOMAIN_SUFFIXES = /\.(com|net|org|xyz|io|co|cn)$/i;
 
-  // 按你的示例，IP 只保留前两段：123.45
   const simplifyEntry = (server) => {
     let s = String(server || "").toLowerCase().trim();
 
     if (!s) return "unknown";
 
-    // IP → 取前两段
     if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) {
       const parts = s.split(".");
       return `${parts[0]}.${parts[1]}`;
     }
 
-    // 域名 → 去后缀
     return s
       .replace(/^www\./, "")
       .replace(DOMAIN_SUFFIXES, "")
@@ -141,34 +218,47 @@ function operator(proxies = []) {
 
   const filteredProxies = proxies.filter(p => !nameClearRegex.test(p.name));
 
-  return filteredProxies.map(p => {
-    // 获取节点名称并进行URL解码
-    const decodedName = decodeURIComponentSafe(p.name || "");
+  return await Promise.all(
+    filteredProxies.map(async (p) => {
+      const decodedName = decodeURIComponentSafe(p.name || "");
+      const serverIp = isIPv4(p.server) ? p.server.trim() : "";
+      const ipCode = serverIp ? await queryIpSbRegionCode(serverIp) : "";
 
-    const text = lower([
-      decodedName,
-      p.server,
-      p.sni,
-      p.host
-    ].join(" "));
+      const text = lower([
+        decodedName,
+        ipCode,
+        p.server,
+        p.sni,
+        p.host
+      ].join(" "));
 
-    // 1️⃣ 地区识别（保留用于国旗）
-    const region = detectRegion(text);
+      // 1️⃣ 地区识别
+      const region = detectRegion(text, ipCode);
 
-    // 2️⃣ 国旗
-    const flag = FLAG_MAP.get(region) || "🌍";
+      // 2️⃣ 国旗
+      const flag = FLAG_MAP.get(region) || "🌍";
 
-    // 3️⃣ IP/入口
-    const entry = simplifyEntry(p.server || p.sni);
+      // 3️⃣ IP/入口
+      const entry = simplifyEntry(p.server || p.sni);
 
-    // 4️⃣ 协议
-    const feature = detectFeature(p);
+      // 4️⃣ 协议
+      const feature = detectFeature(p);
 
-    // 5️⃣ 最终名称：固定“自建”
-    p.name = `${flag} 自建| ${entry} | ${feature}`;
+      // 5️⃣ 最终名称：固定“自建”
+      p.name = `${flag} 自建| ${entry} | ${feature}`;
 
-    return p;
-  });
+      // 6️⃣ 若节点对象附带了原始分享链接/片段字段，同步替换 "#" 到第一个 "-" 之间的地区代码
+      if (ipCode) {
+        for (const rawKey of ["url", "uri", "raw", "_raw", "link"]) {
+          if (typeof p[rawKey] === "string" && p[rawKey].includes("#")) {
+            p[rawKey] = replaceHashBeforeFirstDash(p[rawKey], ipCode);
+          }
+        }
+      }
+
+      return p;
+    })
+  );
 }
 
 console.log("增强版脚本加载完成");
