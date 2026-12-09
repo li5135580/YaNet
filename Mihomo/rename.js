@@ -3,7 +3,7 @@
  * Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版）
  *
  * 功能：
- * 1. 通过 IP.SB 自动查询 IPv4 节点服务器的国家/地区代码
+ * 1. 通过 IP.SB 自动查询 IPv4 / IPv6 节点服务器的国家/地区代码
  * 2. GeoIP 查询结果优先于原节点名称、SNI、Host 中的地区关键词
  * 3. 根据查询到的地区更新国旗
  * 4. 保留原有「国旗 自建| 入口 | 协议」命名格式
@@ -14,7 +14,8 @@
  * 注意：
  * - 本脚本是 Sub-Store「节点操作」中的函数式脚本。
  * - 需要 Sub-Store 后端支持 $substore.http.get。
- * - GeoIP 只查询节点的 IPv4 server；域名、IPv6 不请求 IP.SB。
+ * - GeoIP 查询节点的 IPv4 / IPv6 server；域名不请求 IP.SB。
+ * - 支持压缩 IPv6、完整 IPv6、IPv4-mapped IPv6、方括号和 zone ID。
  */
 
 async function operator(proxies = [], targetPlatform, context) {
@@ -114,23 +115,23 @@ async function operator(proxies = [], targetPlatform, context) {
 
   const DOMAIN_SUFFIXES = /\.(com|net|org|xyz|io|co|cn)$/i;
 
-  const simplifyEntry = (server) => {
-    const s = String(server || "").toLowerCase().trim();
+  // 去除 IPv6 URL 方括号与 zone ID（如 [fe80::1%eth0]）。
+  const stripIPv6Decorations = (value) => {
+    let ip = String(value || "").trim();
 
-    if (!s) return "unknown";
-
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(s)) {
-      const parts = s.split(".");
-      return `${parts[0]}.${parts[1]}`;
+    if (ip.startsWith("[") && ip.endsWith("]")) {
+      ip = ip.slice(1, -1);
     }
 
-    return s
-      .replace(/^www\./, "")
-      .replace(DOMAIN_SUFFIXES, "")
-      .split(".")[0];
+    const zoneIndex = ip.indexOf("%");
+    if (zoneIndex !== -1) {
+      ip = ip.slice(0, zoneIndex);
+    }
+
+    return ip;
   };
 
-  // 严格验证 IPv4
+  // 严格验证 IPv4。
   const isValidIPv4 = (ip) => {
     if (typeof ip !== "string" || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
       return false;
@@ -140,6 +141,145 @@ async function operator(proxies = [], targetPlatform, context) {
       const n = Number(part);
       return n >= 0 && n <= 255;
     });
+  };
+
+  // 将 IPv6 转成 8 组 4 位十六进制数；非法地址返回 null。
+  // 同时支持 :: 压缩写法和 IPv4 嵌入写法（如 ::ffff:192.0.2.1）。
+  const parseIPv6 = (value) => {
+    if (typeof value !== "string") return null;
+
+    let ip = stripIPv6Decorations(value).toLowerCase();
+    if (!ip || ip.indexOf(":") === -1) return null;
+
+    // IPv4-mapped / IPv4-embedded IPv6：将末尾 IPv4 转为两个 hextet。
+    if (ip.includes(".")) {
+      const lastColon = ip.lastIndexOf(":");
+      if (lastColon < 0) return null;
+
+      const ipv4 = ip.slice(lastColon + 1);
+      if (!isValidIPv4(ipv4)) return null;
+
+      const octets = ipv4.split(".").map(Number);
+      const high = ((octets[0] << 8) | octets[1]).toString(16);
+      const low = ((octets[2] << 8) | octets[3]).toString(16);
+      ip = ip.slice(0, lastColon + 1) + high + ":" + low;
+    }
+
+    const compressionIndex = ip.indexOf("::");
+    if (compressionIndex !== -1 && compressionIndex !== ip.lastIndexOf("::")) {
+      return null;
+    }
+
+    let groups;
+
+    if (compressionIndex !== -1) {
+      const leftText = ip.slice(0, compressionIndex);
+      const rightText = ip.slice(compressionIndex + 2);
+      const left = leftText ? leftText.split(":") : [];
+      const right = rightText ? rightText.split(":") : [];
+
+      if ([...left, ...right].some(part => !/^[0-9a-f]{1,4}$/.test(part))) {
+        return null;
+      }
+
+      const missing = 8 - left.length - right.length;
+      // :: 必须至少压缩一组，不能用它代替完整的 8 组地址。
+      if (missing < 1) return null;
+
+      groups = [
+        ...left,
+        ...Array(missing).fill("0"),
+        ...right
+      ];
+    } else {
+      groups = ip.split(":");
+      if (groups.length !== 8 || groups.some(part => !/^[0-9a-f]{1,4}$/.test(part))) {
+        return null;
+      }
+    }
+
+    if (groups.length !== 8) return null;
+    return groups.map(part => part.padStart(4, "0"));
+  };
+
+  // 统一格式，压缩/完整写法的同一个 IPv6 地址只会请求一次。
+  const normalizeIP = (value) => {
+    const ip = stripIPv6Decorations(value);
+    if (isValidIPv4(ip)) return ip;
+
+    const groups = parseIPv6(ip);
+    if (!groups) return "";
+
+    // IPv4-mapped IPv6（::ffff:a.b.c.d）按原生 IPv4 查询，避免 API 对映射地址识别不一致。
+    const numericGroups = groups.map(part => parseInt(part, 16));
+    const isIPv4Mapped = numericGroups.slice(0, 5).every(value => value === 0)
+      && numericGroups[5] === 0xffff;
+    if (isIPv4Mapped) {
+      const a = numericGroups[6] >> 8;
+      const b = numericGroups[6] & 0xff;
+      const c = numericGroups[7] >> 8;
+      const d = numericGroups[7] & 0xff;
+      return `${a}.${b}.${c}.${d}`;
+    }
+
+    return groups.join(":");
+  };
+
+  // 本地/保留 IPv6 地址不送 GeoIP API，避免无意义请求；普通公网 IPv6 正常查询。
+  const isGeoIPEligibleIP = (ip) => {
+    if (isValidIPv4(ip)) return true;
+
+    const groups = parseIPv6(ip);
+    if (!groups) return false;
+
+    const values = groups.map(part => parseInt(part, 16));
+    const allZero = values.every(value => value === 0);
+    const loopback = values.slice(0, 7).every(value => value === 0) && values[7] === 1;
+    const uniqueLocal = (values[0] & 0xfe00) === 0xfc00; // fc00::/7
+    const linkLocal = (values[0] & 0xffc0) === 0xfe80; // fe80::/10
+    const multicast = (values[0] & 0xff00) === 0xff00; // ff00::/8
+    const documentation = values[0] === 0x2001 && values[1] === 0x0db8; // 2001:db8::/32
+    const deprecatedSiteLocal = (values[0] & 0xffc0) === 0xfec0; // fec0::/10
+
+    return !(allZero || loopback || uniqueLocal || linkLocal || multicast || documentation || deprecatedSiteLocal);
+  };
+
+  const isValidIPv6 = (ip) => parseIPv6(ip) !== null;
+
+  const simplifyEntry = (server) => {
+    const s = String(server || "").toLowerCase().trim();
+
+    if (!s) return "unknown";
+
+    if (isValidIPv4(s)) {
+      const parts = s.split(".");
+      return `${parts[0]}.${parts[1]}`;
+    }
+
+    const ipv6Groups = parseIPv6(s);
+    if (ipv6Groups) {
+      const values = ipv6Groups.map(part => parseInt(part, 16));
+      const isIPv4Mapped = values.slice(0, 5).every(value => value === 0)
+        && values[5] === 0xffff;
+
+      if (isIPv4Mapped) {
+        const firstOctet = values[6] >> 8;
+        const secondOctet = values[6] & 0xff;
+        return `${firstOctet}.${secondOctet}`;
+      }
+
+      // 与 IPv4 仅保留前两段的命名习惯一致；先展开再截取，
+      // 避免 2001:db8::1 这类压缩地址被错误截成单个冒号段。
+      return ipv6Groups
+        .slice(0, 2)
+        .map(part => parseInt(part, 16).toString(16))
+        .join(":");
+    }
+
+    return s
+      .replace(/^www\./, "")
+      .replace(DOMAIN_SUFFIXES, "")
+      .split(".")[0];
   };
 
   // ==================== IP.SB GeoIP 查询 ====================
@@ -153,20 +293,21 @@ async function operator(proxies = [], targetPlatform, context) {
   const http = $substore && $substore.http;
 
   const getCountryCode = async (ip) => {
-    if (!isValidIPv4(ip)) return "";
+    const normalizedIP = normalizeIP(ip);
+    if (!normalizedIP || !isGeoIPEligibleIP(normalizedIP)) return "";
 
-    if (geoipCache.has(ip)) {
-      return geoipCache.get(ip);
+    if (geoipCache.has(normalizedIP)) {
+      return geoipCache.get(normalizedIP);
     }
 
-    const cacheKey = GEOIP_CACHE_PREFIX + ip;
+    const cacheKey = GEOIP_CACHE_PREFIX + normalizedIP;
 
     // 读取持久化缓存
     try {
       if (typeof scriptResourceCache !== "undefined") {
         const cached = scriptResourceCache.get(cacheKey);
         if (cached && /^[A-Z]{2}$/.test(String(cached))) {
-          geoipCache.set(ip, String(cached));
+          geoipCache.set(normalizedIP, String(cached));
           return String(cached);
         }
       }
@@ -175,14 +316,14 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     if (!http || typeof http.get !== "function") {
-      console.log("[GeoIP] $substore.http.get 不可用：" + ip);
-      geoipCache.set(ip, "");
+      console.log("[GeoIP] $substore.http.get 不可用：" + normalizedIP);
+      geoipCache.set(normalizedIP, "");
       return "";
     }
 
     try {
       const response = await http.get({
-        url: "https://api.ip.sb/geoip/" + encodeURIComponent(ip),
+        url: "https://api.ip.sb/geoip/" + encodeURIComponent(normalizedIP),
         timeout: GEOIP_TIMEOUT,
         headers: {
           "Accept": "application/json",
@@ -211,7 +352,7 @@ async function operator(proxies = [], targetPlatform, context) {
         throw new Error("IP.SB 未返回有效 country_code");
       }
 
-      geoipCache.set(ip, countryCode);
+      geoipCache.set(normalizedIP, countryCode);
 
       try {
         if (typeof scriptResourceCache !== "undefined") {
@@ -221,12 +362,12 @@ async function operator(proxies = [], targetPlatform, context) {
         // 缓存写入失败不影响结果
       }
 
-      console.log("[GeoIP] " + ip + " -> " + countryCode);
+      console.log("[GeoIP] " + normalizedIP + " -> " + countryCode);
       return countryCode;
 
     } catch (error) {
-      console.log("[GeoIP] 查询失败 " + ip + "：" + String(error && error.message || error));
-      geoipCache.set(ip, "");
+      console.log("[GeoIP] 查询失败 " + normalizedIP + "：" + String(error && error.message || error));
+      geoipCache.set(normalizedIP, "");
       return "";
     }
   };
@@ -261,14 +402,14 @@ async function operator(proxies = [], targetPlatform, context) {
     return p && !nameClearRegex.test(String(p.name || ""));
   });
 
-  // 收集所有唯一 IPv4
+  // 收集所有唯一 IPv4 / IPv6，并通过标准化形式去重。
   const uniqueIPs = [...new Set(
     filteredProxies
-      .map(p => String(p.server || "").trim())
-      .filter(isValidIPv4)
+      .map(p => normalizeIP(p.server || ""))
+      .filter(ip => ip && isGeoIPEligibleIP(ip))
   )];
 
-  console.log("[GeoIP] 待查询唯一 IPv4 数量：" + uniqueIPs.length);
+  console.log("[GeoIP] 待查询唯一 IPv4 / IPv6 数量：" + uniqueIPs.length);
 
   // 分批并发查询
   for (let i = 0; i < uniqueIPs.length; i += GEOIP_CONCURRENCY) {
@@ -288,8 +429,8 @@ async function operator(proxies = [], targetPlatform, context) {
     ].join(" "));
 
     // 优先使用 IP.SB 查询结果
-    const serverIP = String(p.server || "").trim();
-    const countryCode = isValidIPv4(serverIP)
+    const serverIP = normalizeIP(p.server || "");
+    const countryCode = serverIP
       ? (geoipCache.get(serverIP) || "")
       : "";
 
