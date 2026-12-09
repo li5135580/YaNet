@@ -23,7 +23,7 @@ function stringToArray(val) {
 // ==========================================
 
 const _skipIps =
-  '10.0.0.0/8;100.64.0.0/10;127.0.0.0/8;169.254.0.0/16;172.16.0.0/12;192.168.0.0/16;198.18.0.0/16;FC00::/7;FE80::/10;::1/128'
+  '10.0.0.0/8;100.64.0.0/10;127.0.0.0/8;169.254.0.0/16;172.16.0.0/12;192.168.0.0/16;198.18.0.0/16;FC00::/7;FE80::/10;::/128;::1/128;FF00::/8'
 
 /**
  * 多订阅聚合配置
@@ -73,7 +73,7 @@ const args =
         chinaDNS: _chinaDohDns,
         allowLan: false, // 默认仅监听本机（PC/移动端安全默认）；家庭共享场景由路由器
         // 网关层承担，无需开放；确需开放时用客户端 GUI"允许局域网"开关（覆盖本值）
-        ipv6: false, // 禁用 IPv6，彻底规避双栈回退卡顿
+        ipv6: true, // 启用 IPv6 双栈；网络无可用 IPv6 时可设为 false
         logLevel: 'error',
         githubProxy: 'https://ghfast.top/',
         // ⚠️ 分享脚本或产物 YAML 前，务必先脱敏 subscriptions 里的订阅地址（含 Token）
@@ -102,7 +102,7 @@ let defaultDNS = args.defaultDNS ?? _chinaIpDns
 let directDNS = args.directDNS ?? _chinaIpDns
 let chinaDNS = args.chinaDNS ?? _chinaDohDns
 let allowLan = args.allowLan ?? false
-let ipv6 = args.ipv6 ?? false
+let ipv6 = args.ipv6 ?? true
 let logLevel = args.logLevel ?? 'error'
 let githubProxy = args.githubProxy ?? 'https://ghfast.top/'
 let subscriptions = args.subscriptions ?? _proxyProviders
@@ -254,8 +254,8 @@ if (regionSet === 'all') {
 // ==========================================
 const dnsConfig = {
   enable: true,
-  listen: '0.0.0.0:53',
-  ipv6: false, // 强制关闭 IPv6 DNS 解析
+  listen: ipv6 ? ':53' : '0.0.0.0:53', // :53 使用 IPv4/IPv6 通配监听
+  ipv6: ipv6, // 与顶层 ipv6 开关联动，允许 AAAA 解析
 
   'independent-cache': true,
   'cache-size': 8192,
@@ -269,6 +269,7 @@ const dnsConfig = {
 
   'enhanced-mode': 'fake-ip',
   'fake-ip-range': '198.18.0.0/16',
+  ...(ipv6 ? { 'fake-ip-range6': 'fdfe:dcba:9876::1/64' } : {}),
   'fake-ip-filter-mode': 'blacklist',
 
   'fake-ip-filter': [
@@ -715,6 +716,7 @@ function main(config) {
   config['allow-lan'] = allowLan
   config['bind-address'] = allowLan ? '*' : '127.0.0.1'
   config['mode'] = 'rule'
+  // 顶层开关同时控制 DNS AAAA、Fake-IP IPv6 地址与 TUN IPv6 接口。
   config['ipv6'] = ipv6
 
   config['mixed-port'] = 7890
@@ -774,7 +776,7 @@ function main(config) {
     server: 'cn.ntp.org.cn'
   }
 
-  config['tun'] = {
+  const tunConfig = {
     enable: true,
     stack: 'system',
     device: 'utun1999',
@@ -789,6 +791,13 @@ function main(config) {
     'route-exclude-address': skipIps.filter((ip) => ip !== '198.18.0.0/16'),
     'dns-hijack': ['any:53', 'tcp://any:53'],
   }
+
+  // IPv6 TUN 地址仅在启用双栈时写入，关闭 IPv6 时保持原有 IPv4 行为。
+  if (ipv6) {
+    tunConfig['inet6-address'] = ['fdfe:dcba:9876::1/126']
+  }
+
+  config['tun'] = tunConfig
 
   config['geox-url'] = {
     geoip: `${githubProxy}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.dat`,
