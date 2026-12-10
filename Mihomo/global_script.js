@@ -967,7 +967,7 @@ function main(config) {
   const functionalGroups = []
 
   // 1. 主节点
-  const primaryRegex = /(?:🤖|free)/i
+  const primaryRegex = /(?:自建|free)/i
   const primaryProxies = allLocalProxyNames.filter((name) =>
     primaryRegex.test(name)
   )
@@ -986,7 +986,7 @@ function main(config) {
 
     if (hasProviders) {
       primaryGroup.use = providerKeys
-      primaryGroup.filter = '(?i)🤖|free'
+      primaryGroup.filter = '(?i)自建|free'
     }
 
     functionalGroups.push(primaryGroup)
