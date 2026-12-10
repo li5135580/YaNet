@@ -1,15 +1,14 @@
 /**
- * Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版 + 自动命名）
+ * Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版）
  *
  * 功能：
  * 1. 通过 IP.SB 自动查询 IPv4 / IPv6 节点服务器的国家/地区代码
  * 2. GeoIP 查询结果优先于原节点名称、SNI、Host 中的地区关键词
  * 3. 根据查询到的地区更新国旗
- * 4. 自动从链接 # 后、第一个 - 前提取名称（如 绿云软银0.25）
- * 5. 最终命名格式：🇯🇵 自建绿云软银0.25| HYSTERIA2（已去掉 IP 节选）
- * 6. 保留信息节点过滤、协议类型识别
- * 7. 相同 IP 使用内存缓存并在本次运行中去重，减少 API 请求
- * 8. 查询失败时回退到原有名称识别逻辑，不影响节点输出
+ * 4. 提取节点名称中“#”后至第一个“-”之间的内容作为节点名称（兼容 Sub-Store 已剥离“#”的场景）
+ * 5. 保留「国旗 自建丨节点名称| 协议」命名格式，移除 IP 节选展示
+ * 6. 保留信息节点过滤、协议类型识别、内存与持久化缓存去重
+ * 7. 查询失败时回退到原有名称识别逻辑，不影响节点输出
  *
  * 注意：
  * - 本脚本是 Sub-Store「节点操作」中的函数式脚本。
@@ -38,6 +37,23 @@ async function operator(proxies = [], targetPlatform, context) {
     } catch (e) {
       return str;
     }
+  };
+
+  // 提取节点名称中 "#" 后面到第一个 "-" 之间的内容；若不存在 "-" 则保留原名称
+  const extractNodeName = (name) => {
+    const decoded = decodeURIComponentSafe(name || "").trim();
+    if (!decoded) return "Node";
+
+    const hashIndex = decoded.indexOf("#");
+    const afterHash = (hashIndex !== -1 ? decoded.slice(hashIndex + 1) : decoded).trim();
+    if (!afterHash) return "Node";
+
+    const dashIndex = afterHash.indexOf("-");
+    if (dashIndex > 0) {
+      return afterHash.slice(0, dashIndex).trim() || afterHash;
+    }
+
+    return afterHash;
   };
 
   // ==================== 信息节点过滤 ====================
@@ -111,31 +127,7 @@ async function operator(proxies = [], targetPlatform, context) {
     return "其他";
   };
 
-  // ==================== 自动提取命名标签 ====================
-  // 从任意节点链接或名称中，取 # 后面、第一个 - 之前的内容
-  // 例：#绿云软银0.25-7995067e-5763-4bec-85e3-c7795 → 绿云软银0.25
-  const extractNameTag = (raw) => {
-    let s = decodeURIComponentSafe(raw || "").trim();
-    if (!s) return "";
-
-    // 若是完整链接，只取 # 后面的部分
-    const hashIndex = s.indexOf("#");
-    if (hashIndex !== -1) {
-      s = s.slice(hashIndex + 1);
-    }
-
-    // 取第一个 - 之前的内容
-    const dashIndex = s.indexOf("-");
-    if (dashIndex !== -1) {
-      s = s.slice(0, dashIndex);
-    }
-
-    return s.trim();
-  };
-
-  // ==================== IP / 域名处理 ====================
-
-  const DOMAIN_SUFFIXES = /\.(com|net|org|xyz|io|co|cn)$/i;
+  // ==================== IP 处理 ====================
 
   // 去除 IPv6 URL 方括号与 zone ID（如 [fe80::1%eth0]）。
   const stripIPv6Decorations = (value) => {
@@ -265,8 +257,6 @@ async function operator(proxies = [], targetPlatform, context) {
 
     return !(allZero || loopback || uniqueLocal || linkLocal || multicast || documentation || deprecatedSiteLocal);
   };
-
-  const isValidIPv6 = (ip) => parseIPv6(ip) !== null;
 
   // ==================== IP.SB GeoIP 查询 ====================
 
@@ -430,22 +420,17 @@ async function operator(proxies = [], targetPlatform, context) {
     // 国旗
     const flag = FLAG_MAP.get(region) || "🌍";
 
-    // 自动提取名称标签（# 后第一个 - 前）
-    const nameTag = extractNameTag(p.name || "");
+    // 提取 # 后至第一个 - 之间的节点名称
+    const nodeName = extractNodeName(p.name);
 
     // 协议类型
     const feature = detectFeature(p);
 
-    // 最终格式：🇯🇵 自建绿云软银0.25| HYSTERIA2（已去掉 IP 节选）
-    if (nameTag) {
-      p.name = `${flag} 自建丨${nameTag}| ${feature}`;
-    } else {
-      // 提取失败时回退到简单格式
-      p.name = `${flag} 自建| ${feature}`;
-    }
+    // 最终命名格式：国旗 自建丨节点名称| 协议
+    p.name = `${flag} 自建丨${nodeName}| ${feature}`;
 
     return p;
   });
 }
 
-console.log("Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版 + 自动命名）加载完成");
+console.log("Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版）加载完成");
