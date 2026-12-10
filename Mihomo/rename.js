@@ -451,7 +451,7 @@ async function operator(proxies = [], targetPlatform, context) {
     const feature = detectFeature(p);
 
     // 保留原脚本命名格式
-    p.name = `${flag} ☻| ${entry} | ${feature}`;
+    p.name = `${flag} 🤖${entry} | ${feature}`;
 
     return p;
   });
