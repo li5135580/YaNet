@@ -1,15 +1,15 @@
-
 /**
- * Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版）
+ * Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版 + 自动命名）
  *
  * 功能：
  * 1. 通过 IP.SB 自动查询 IPv4 / IPv6 节点服务器的国家/地区代码
  * 2. GeoIP 查询结果优先于原节点名称、SNI、Host 中的地区关键词
  * 3. 根据查询到的地区更新国旗
- * 4. 保留原有「国旗 自建| 入口 | 协议」命名格式
- * 5. 保留信息节点过滤、入口 IP 简化、协议类型识别
- * 6. 相同 IP 使用内存缓存并在本次运行中去重，减少 API 请求
- * 7. 查询失败时回退到原有名称识别逻辑，不影响节点输出
+ * 4. 自动从链接 # 后、第一个 - 前提取名称（如 绿云软银0.25）
+ * 5. 最终命名格式：🇯🇵 自建绿云软银0.25| HYSTERIA2（已去掉 IP 节选）
+ * 6. 保留信息节点过滤、协议类型识别
+ * 7. 相同 IP 使用内存缓存并在本次运行中去重，减少 API 请求
+ * 8. 查询失败时回退到原有名称识别逻辑，不影响节点输出
  *
  * 注意：
  * - 本脚本是 Sub-Store「节点操作」中的函数式脚本。
@@ -109,6 +109,28 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     return "其他";
+  };
+
+  // ==================== 自动提取命名标签 ====================
+  // 从任意节点链接或名称中，取 # 后面、第一个 - 之前的内容
+  // 例：#绿云软银0.25-7995067e-5763-4bec-85e3-c7795 → 绿云软银0.25
+  const extractNameTag = (raw) => {
+    let s = decodeURIComponentSafe(raw || "").trim();
+    if (!s) return "";
+
+    // 若是完整链接，只取 # 后面的部分
+    const hashIndex = s.indexOf("#");
+    if (hashIndex !== -1) {
+      s = s.slice(hashIndex + 1);
+    }
+
+    // 取第一个 - 之前的内容
+    const dashIndex = s.indexOf("-");
+    if (dashIndex !== -1) {
+      s = s.slice(0, dashIndex);
+    }
+
+    return s.trim();
   };
 
   // ==================== IP / 域名处理 ====================
@@ -245,42 +267,6 @@ async function operator(proxies = [], targetPlatform, context) {
   };
 
   const isValidIPv6 = (ip) => parseIPv6(ip) !== null;
-
-  const simplifyEntry = (server) => {
-    const s = String(server || "").toLowerCase().trim();
-
-    if (!s) return "unknown";
-
-    if (isValidIPv4(s)) {
-      const parts = s.split(".");
-      return `${parts[0]}.${parts[1]}`;
-    }
-
-    const ipv6Groups = parseIPv6(s);
-    if (ipv6Groups) {
-      const values = ipv6Groups.map(part => parseInt(part, 16));
-      const isIPv4Mapped = values.slice(0, 5).every(value => value === 0)
-        && values[5] === 0xffff;
-
-      if (isIPv4Mapped) {
-        const firstOctet = values[6] >> 8;
-        const secondOctet = values[6] & 0xff;
-        return `${firstOctet}.${secondOctet}`;
-      }
-
-      // 与 IPv4 仅保留前两段的命名习惯一致；先展开再截取，
-      // 避免 2001:db8::1 这类压缩地址被错误截成单个冒号段。
-      return ipv6Groups
-        .slice(0, 2)
-        .map(part => parseInt(part, 16).toString(16))
-        .join(":");
-    }
-
-    return s
-      .replace(/^www\./, "")
-      .replace(DOMAIN_SUFFIXES, "")
-      .split(".")[0];
-  };
 
   // ==================== IP.SB GeoIP 查询 ====================
 
@@ -444,17 +430,22 @@ async function operator(proxies = [], targetPlatform, context) {
     // 国旗
     const flag = FLAG_MAP.get(region) || "🌍";
 
-    // 入口 IP / 域名简化
-    const entry = simplifyEntry(p.server || p.sni);
+    // 自动提取名称标签（# 后第一个 - 前）
+    const nameTag = extractNameTag(p.name || "");
 
     // 协议类型
     const feature = detectFeature(p);
 
-    // 保留原脚本命名格式
-    p.name = `${flag} 自建丨${entry}|${feature}`;
+    // 最终格式：🇯🇵 自建绿云软银0.25| HYSTERIA2（已去掉 IP 节选）
+    if (nameTag) {
+      p.name = `${flag} 自建丨${nameTag}| ${feature}`;
+    } else {
+      // 提取失败时回退到简单格式
+      p.name = `${flag} 自建| ${feature}`;
+    }
 
     return p;
   });
 }
 
-console.log("Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版）加载完成");
+console.log("Ultimate Sub-Store Rename Script（IP.SB GeoIP 增强版 + 自动命名）加载完成");
