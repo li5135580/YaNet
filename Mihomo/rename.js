@@ -7,8 +7,9 @@
  * 3. 根据查询到的地区更新国旗
  * 4. 提取节点名称中“#”后至第一个“-”之间的内容作为节点名称（兼容 Sub-Store 已剥离“#”的场景）
  * 5. 保留「国旗 自建丨节点名称| 协议」命名格式，移除 IP 节选展示
- * 6. 保留信息节点过滤、协议类型识别、内存与持久化缓存去重
- * 7. 查询失败时回退到原有名称识别逻辑，不影响节点输出
+ * 6. 自动对重名节点追加序号（01、02...），避免客户端报 duplicate name 错误
+ * 7. 保留信息节点过滤、协议类型识别、内存与持久化缓存去重
+ * 8. 查询失败时回退到原有名称识别逻辑，不影响节点输出
  *
  * 注意：
  * - 本脚本是 Sub-Store「节点操作」中的函数式脚本。
@@ -393,8 +394,8 @@ async function operator(proxies = [], targetPlatform, context) {
     await Promise.all(batch.map(ip => getCountryCode(ip)));
   }
 
-  // 统一命名
-  return filteredProxies.map(p => {
+  // 第一步：生成基础名称
+  const namedProxies = filteredProxies.map(p => {
     const decodedName = decodeURIComponentSafe(p.name || "");
 
     const text = lower([
@@ -426,10 +427,45 @@ async function operator(proxies = [], targetPlatform, context) {
     // 协议类型
     const feature = detectFeature(p);
 
-    // 最终命名格式：国旗 自建丨节点名称| 协议
-    p.name = `${flag} 自建丨${nodeName}| ${feature}`;
+    // 最终基础格式：国旗 自建丨节点名称| 协议
+    const baseName = `${flag} 自建丨${nodeName}| ${feature}`;
 
-    return p;
+    return { proxy: p, baseName };
+  });
+
+  // 第二步：统计重名并自动追加序号去重
+  const nameCounts = new Map();
+  for (const item of namedProxies) {
+    nameCounts.set(item.baseName, (nameCounts.get(item.baseName) || 0) + 1);
+  }
+
+  const nameIndex = new Map();
+  const usedNames = new Set();
+
+  return namedProxies.map(({ proxy, baseName }) => {
+    const total = nameCounts.get(baseName) || 1;
+    let finalName = baseName;
+
+    if (total > 1) {
+      let idx = (nameIndex.get(baseName) || 0) + 1;
+      nameIndex.set(baseName, idx);
+      finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+      while (usedNames.has(finalName)) {
+        idx += 1;
+        nameIndex.set(baseName, idx);
+        finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+      }
+    } else if (usedNames.has(finalName)) {
+      let idx = 2;
+      while (usedNames.has(`${baseName} ${String(idx).padStart(2, "0")}`)) {
+        idx += 1;
+      }
+      finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+    }
+
+    usedNames.add(finalName);
+    proxy.name = finalName;
+    return proxy;
   });
 }
 
