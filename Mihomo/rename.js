@@ -428,7 +428,7 @@ async function operator(proxies = [], targetPlatform, context) {
     const feature = detectFeature(p);
 
     // 最终基础格式：国旗 自建丨节点名称| 协议
-    const baseName = `${flag} 自建丨${nodeName}| ${feature}`;
+    const baseName = `${flag} 自建丨${nodeName} 丨 ${feature}`;
 
     return { proxy: p, baseName };
   });
