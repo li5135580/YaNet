@@ -967,7 +967,7 @@ function main(config) {
   const functionalGroups = []
 
   // 1. 主节点
-  const primaryRegex = /(?:自建|free)/i
+  const primaryRegex = /(?:🤖|free)/i
   const primaryProxies = allLocalProxyNames.filter((name) =>
     primaryRegex.test(name)
   )
@@ -986,7 +986,7 @@ function main(config) {
 
     if (hasProviders) {
       primaryGroup.use = providerKeys
-      primaryGroup.filter = '(?i)自建|free'
+      primaryGroup.filter = '(?i)🤖|free'
     }
 
     functionalGroups.push(primaryGroup)
@@ -1012,7 +1012,7 @@ function main(config) {
   if (hasProviders) {
     backupGroup.use = providerKeys
     backupGroup.filter = '(?i)日本|🇯🇵|jp|japan|新加坡|🇸🇬|sg|singapore'
-    backupGroup['exclude-filter'] = '(?i)自建|free|专线'
+    backupGroup['exclude-filter'] = '(?i)🤖|free|专线'
   }
 
   functionalGroups.push(backupGroup)
