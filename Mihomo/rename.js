@@ -1,6 +1,6 @@
 /**
- * Ultimate Sub-Store Rename Script (Custom Short IP Format)
- * 输出格式：国旗 自建丨节点名称丨简略可区分IP（重名自动追加 01、02...）
+ * Ultimate Sub-Store Rename Script (Custom Short IP + Strict Duplicate Numbering)
+ * 输出格式：国旗 自建丨节点名称丨简略可区分IP（重名统一追加 01、02...，严格防冲突）
  */
 
 async function operator(proxies = [], targetPlatform, context) {
@@ -31,9 +31,6 @@ async function operator(proxies = [], targetPlatform, context) {
     }
   };
 
-  // 提取节点名称：
-  // 1) 优先取 # 后至第一个 - 之间的内容（如 Solare01-los-free01 -> Solare01）
-  // 2) 若 p.name 已被改写成 "Hysteria2 [2607:...]:65031" 等默认名，尝试剥离协议与地址前缀
   const extractNodeName = (proxy) => {
     const rawName = decodeURIComponentSafe((proxy && proxy.name) || "").trim();
     if (!rawName) return "Node";
@@ -50,7 +47,6 @@ async function operator(proxies = [], targetPlatform, context) {
       return afterHash.slice(0, dashIndex).trim() || afterHash;
     }
 
-    // 兼容上游把节点名改写为 "协议 [IPv6]:端口" 或 "协议 IP:端口" 的情况
     const cleaned = afterHash
       .replace(
         /^(?:hysteria2|hy2|vless|vmess|trojan|ss|ssr|tuic|anytls|wireguard|wg)\s+/i,
@@ -305,10 +301,6 @@ async function operator(proxies = [], targetPlatform, context) {
     );
   };
 
-  // 生成简略且可区分的 IP/地址标识：
-  // - IPv4（如 192.0.2.123）-> *.2.123（保留后两段，同网段节点易区分）
-  // - IPv6（如 2607:e0c0:0006:0004:0000:0000:0000:0102）-> 2607..:102（保留首段与尾段去前导零）
-  // - 域名 -> 主机/主域名简略形式
   const formatShortAddress = (rawServer) => {
     const cleanServer = stripIPDecorations(rawServer || "");
     if (!cleanServer) return "unknown";
@@ -325,7 +317,6 @@ async function operator(proxies = [], targetPlatform, context) {
       return `${first}..:${last}`;
     }
 
-    // 域名兜底：若过长则取首尾简写
     if (cleanServer.length > 20) {
       return `${cleanServer.slice(0, 8)}..${cleanServer.slice(-8)}`;
     }
@@ -640,47 +631,36 @@ async function operator(proxies = [], targetPlatform, context) {
   });
 
 
-  // ==================== 12. 重名自动编号 ====================
+  // ==================== 12. 重复名称自动编号（01, 02...） ====================
 
   const nameCounts = new Map();
-
   for (const item of namedProxies) {
-    nameCounts.set(
-      item.baseName,
-      (nameCounts.get(item.baseName) || 0) + 1
-    );
+    nameCounts.set(item.baseName, (nameCounts.get(item.baseName) || 0) + 1);
   }
 
-  const nameIndex = new Map();
+  const nextSeqMap = new Map();
   const usedNames = new Set();
 
+  const formatWithIndex = (base, num) => {
+    return `${base} ${String(num).padStart(2, "0")}`;
+  };
+
   return namedProxies.map(({ proxy, baseName }) => {
-    const total = nameCounts.get(baseName) || 1;
+    const totalWithSameBase = nameCounts.get(baseName) || 1;
     let finalName = baseName;
 
-    if (total > 1) {
-      let idx = (nameIndex.get(baseName) || 0) + 1;
-      nameIndex.set(baseName, idx);
+    // 只要基础名出现超过 1 次，或者该名称已被占用，就从 01 开始编号
+    if (totalWithSameBase > 1 || usedNames.has(finalName)) {
+      let seq = nextSeqMap.get(baseName) || 1;
+      let candidate = formatWithIndex(baseName, seq);
 
-      finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
-
-      while (usedNames.has(finalName)) {
-        idx += 1;
-        nameIndex.set(baseName, idx);
-        finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
-      }
-    } else if (usedNames.has(finalName)) {
-      let idx = 2;
-
-      while (
-        usedNames.has(
-          `${baseName} ${String(idx).padStart(2, "0")}`
-        )
-      ) {
-        idx += 1;
+      while (usedNames.has(candidate)) {
+        seq += 1;
+        candidate = formatWithIndex(baseName, seq);
       }
 
-      finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+      nextSeqMap.set(baseName, seq + 1);
+      finalName = candidate;
     }
 
     usedNames.add(finalName);
@@ -690,5 +670,5 @@ async function operator(proxies = [], targetPlatform, context) {
 }
 
 console.log(
-  "Ultimate Sub-Store Rename Script（简略可区分 IP 版）加载完成"
+  "Ultimate Sub-Store Rename Script（简略可区分 IP + 重复编号 01/02 版）加载完成"
 );
