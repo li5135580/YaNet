@@ -1559,10 +1559,8 @@ function main(config) {
     type: 'url-test',
     tolerance: 0,
     proxies: unique(backupCandidates),
-    // 日本国旗图标。注：Mihomo Party 的 icon 仅支持 http(s) URL 或内联 <svg>
-    // （渲染逻辑为 icon.startsWith('<svg') ? data URI : img src），
-    // Emoji 字符串会被当成 URL 导致图标空白，故此处使用内联 SVG 国旗。
-    icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><rect width="60" height="40" fill="#fff"/><circle cx="30" cy="20" r="10" fill="#bc002d"/></svg>'
+    // 日本国旗图标（与主节点同款 Qure IconSet URL 格式）
+    icon: 'https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Japan.png'
   }
 
   functionalGroups.push(backupGroup)
