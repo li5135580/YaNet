@@ -2,1061 +2,996 @@
 /**
  * Ultimate Sub-Store Rename Script
  *
- * 最终格式：
- * 🇨🇦Solare01 01丨2607..:102
- *
- * 规则：
- * 1. 提取 URI 中 # 后第一个 - 之前的全部内容。
- * 2. 原始节点名称中的数字完整保留。
- * 3. 自动重复编号独立生成，从 01 开始。
- * 4. 国家后缀优先于 GeoIP。
- * 5. 国家后缀无法识别时使用 GeoIP。
- * 6. GeoIP 失败时使用节点名称关键词。
- * 7. IPv6 显示首尾段，例如 2607..:102。
- * 8. IPv4 显示首尾段，例如 1.2..4。
- * 9. 最终只显示一个国旗，不显示协议类型。
- * 10. 支持 IPv4 / IPv6、域名解析、缓存及并发去重。
+ * 功能：
+ * 1. 输出格式：国旗 自建丨节点名称丨简略地址
+ * 2. GeoIP 主查询 IPWho.is，失败后使用 IP.SB 备用
+ * 3. 支持 IPv4、IPv6、IPv4-Mapped IPv6
+ * 4. 过滤非公网/特殊用途地址，避免无效 GeoIP 请求
+ * 5. 域名节点可使用 Sub-Store 已解析的 _IP / _IPv4 / _IPv6 / _resolved_ips
+ * 6. 地区识别优先级：GeoIP > 原始节点名称 > server > SNI > Host
+ * 7. 原始节点名称中的 #xxx-约定仍然支持，但不再无条件截断普通连字符
+ * 8. IPv4 简写只保留首段和末段，以 * 连接
+ * 9. IPv6 简写只保留首段和末段，以 : 连接
+ * 10. 仅重复节点名称才编号，并预留天然名称避免冲突
+ * 11. 失败缓存、持久化缓存、并发控制、请求数量上限及 IP.SB 请求间隔控制
  */
 
 async function operator(proxies = [], targetPlatform, context) {
 
-  // =========================================================
-  // 1. 配置
-  // =========================================================
+  // ============================================================
+  // 1. 基础配置
+  // ============================================================
 
-  const CONFIG = {
-    IPWHO_TIMEOUT: 5000,
-    IPSB_TIMEOUT: 5000,
-    DNS_TIMEOUT: 5000,
+  const GEOIP_CACHE_PREFIX = "rename-ip-geoip-v4:";
+  const GEOIP_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+  const GEOIP_FAILURE_TTL = 10 * 60 * 1000;
+  const GEOIP_TIMEOUT = 3500;
+  const GEOIP_CONCURRENCY = 4;
+  const GEOIP_MAX_UNIQUE_IPS = 60;
+  const IPSB_MIN_INTERVAL = 250;
+  const QUERY_RESOLVED_DOMAIN_IP = true;
 
-    GEOIP_CONCURRENCY: 8,
-    DNS_CONCURRENCY: 5,
+  const nameClearRegex = /(套餐|到期|剩余|流量|订阅|官网|客服|测试|群|过期|工单)/i;
 
-    DNS_ENABLE: true,
-    SHOW_IP: true,
-
-    CACHE_TTL: 7 * 24 * 60 * 60 * 1000,
-    CACHE_KEY: "ultimate_substore_rename_cache_v7",
-
-    SEPARATOR: "丨"
-  };
-
-  // =========================================================
-  // 2. 基础工具
-  // =========================================================
-
-  const cleanText = value => {
+  const safeString = (value) => {
     if (value === undefined || value === null) return "";
     return String(value).trim();
   };
 
-  const safeDecode = value => {
+  const lower = (value) => safeString(value).toLowerCase();
+
+  const decodeURIComponentSafe = (value) => {
+    const text = safeString(value);
     try {
-      return decodeURIComponent(value);
-    } catch {
-      return value;
+      return decodeURIComponent(text);
+    } catch (error) {
+      return text;
     }
   };
 
-  const unique = array => [...new Set(array.filter(Boolean))];
-
-  const isIPv4 = ip => {
-    const parts = String(ip).split(".");
-
-    if (parts.length !== 4) return false;
-
-    return parts.every(part => {
-      if (!/^\d{1,3}$/.test(part)) return false;
-
-      const n = Number(part);
-      return n >= 0 && n <= 255;
-    });
+  const log = (message) => {
+    try {
+      console.log(`[Rename] ${message}`);
+    } catch (error) {}
   };
 
-  const isIPv6 = ip => {
-    ip = String(ip || "").replace(/^\[|\]$/g, "");
 
-    if (!ip.includes(":")) return false;
-    if (!/^[0-9a-f:.]+$/i.test(ip)) return false;
+  // ============================================================
+  // 2. 国家代码、国旗和地区识别
+  // ============================================================
 
-    if (ip.includes(".")) {
-      const last = ip.substring(ip.lastIndexOf(":") + 1);
+  const countryCodeToFlag = (countryCode) => {
+    const code = safeString(countryCode).toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return "";
 
-      if (!isIPv4(last)) return false;
-    }
+    const specialFlags = {
+      UK: "🇬🇧",
+      XK: "🇽🇰"
+    };
 
-    return ip.split(":").length <= 8;
+    if (specialFlags[code]) return specialFlags[code];
+
+    const base = 0x1F1E6;
+    const first = base + code.charCodeAt(0) - 65;
+    const second = base + code.charCodeAt(1) - 65;
+
+    return String.fromCodePoint(first, second);
   };
 
-  const normalizeIP = value => {
-    let ip = cleanText(value);
+  const flagToCountryCode = (flag) => {
+    const text = safeString(flag);
+    if (text.length !== 4) return "";
 
-    ip = ip.replace(/^\[|\]$/g, "");
-    ip = ip.replace(/^https?:\/\//i, "");
-    ip = ip.split("/")[0];
-    ip = ip.split("?")[0];
-    ip = ip.split("#")[0];
+    const first = text.charCodeAt(1);
+    const second = text.charCodeAt(3);
 
-    if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
-      ip = ip.replace(/:\d+$/, "");
+    if (
+      text.charCodeAt(0) !== 0xD83C ||
+      text.charCodeAt(2) !== 0xD83C ||
+      first < 0xDDE6 || first > 0xDDFF ||
+      second < 0xDDE6 || second > 0xDDFF
+    ) {
+      return "";
     }
 
-    if (isIPv4(ip) || isIPv6(ip)) {
-      return ip.toLowerCase();
-    }
-
-    return "";
-  };
-
-  const isPublicIP = value => {
-    const ip = normalizeIP(value);
-
-    if (!ip) return false;
-
-    if (isIPv4(ip)) {
-      const p = ip.split(".").map(Number);
-      const [a, b] = p;
-
-      if (a === 0 || a === 10 || a === 127) return false;
-      if (a === 169 && b === 254) return false;
-      if (a === 172 && b >= 16 && b <= 31) return false;
-      if (a === 192 && b === 168) return false;
-      if (a >= 224) return false;
-
-      return true;
-    }
-
-    if (isIPv6(ip)) {
-      const lower = ip.toLowerCase();
-
-      if (lower === "::" || lower === "::1") return false;
-      if (lower.startsWith("fc") || lower.startsWith("fd")) return false;
-      if (/^fe[89ab]/i.test(lower)) return false;
-      if (lower.startsWith("ff")) return false;
-
-      return true;
-    }
-
-    return false;
-  };
-
-  // =========================================================
-  // 3. 国家代码与国旗
-  // =========================================================
-
-  const COUNTRY_ALIASES = {
-    UK: "GB",
-    USA: "US",
-    ENGLAND: "GB",
-    KOREA: "KR",
-    RUSSIA: "RU",
-    VIETNAM: "VN",
-    TURKEY: "TR",
-    UAE: "AE"
-  };
-
-  const normalizeCountryCode = code => {
-    code = cleanText(code).toUpperCase();
-
-    if (!code) return "";
-
-    if (COUNTRY_ALIASES[code]) {
-      return COUNTRY_ALIASES[code];
-    }
-
-    return /^[A-Z]{2}$/.test(code) ? code : "";
-  };
-
-  const countryCodeToFlag = code => {
-    code = normalizeCountryCode(code);
-
-    if (!code) return "";
-
-    return String.fromCodePoint(
-      ...[...code].map(char => 127397 + char.charCodeAt(0))
+    return String.fromCharCode(
+      65 + first - 0xDDE6,
+      65 + second - 0xDDE6
     );
   };
 
-  // =========================================================
-  // 4. 国家关键词备用识别
-  // =========================================================
-
-  const COUNTRY_KEYWORDS = [
-    { code: "US", patterns: [/美国/i, /\bUSA\b/i, /\bUS\b/i, /United States/i] },
-    { code: "CA", patterns: [/加拿大/i, /\bCanada\b/i] },
-    { code: "GB", patterns: [/英国/i, /\bUK\b/i, /\bGB\b/i, /United Kingdom/i] },
-    { code: "JP", patterns: [/日本/i, /\bJapan\b/i, /\bJP\b/i] },
-    { code: "KR", patterns: [/韩国/i, /南韩/i, /\bKorea\b/i, /\bKR\b/i] },
-    { code: "SG", patterns: [/新加坡/i, /\bSingapore\b/i, /\bSG\b/i] },
-    { code: "HK", patterns: [/香港/i, /\bHong Kong\b/i, /\bHK\b/i] },
-    { code: "TW", patterns: [/台湾/i, /台灣/i, /\bTaiwan\b/i, /\bTW\b/i] },
-    { code: "DE", patterns: [/德国/i, /\bGermany\b/i, /\bDE\b/i] },
-    { code: "FR", patterns: [/法国/i, /\bFrance\b/i, /\bFR\b/i] },
-    { code: "NL", patterns: [/荷兰/i, /\bNetherlands\b/i, /\bNL\b/i] },
-    { code: "RU", patterns: [/俄罗斯/i, /\bRussia\b/i, /\bRU\b/i] },
-    { code: "AU", patterns: [/澳大利亚/i, /澳洲/i, /\bAustralia\b/i, /\bAU\b/i] },
-    { code: "NZ", patterns: [/新西兰/i, /\bNew Zealand\b/i, /\bNZ\b/i] },
-    { code: "IN", patterns: [/印度/i, /\bIndia\b/i, /\bIN\b/i] },
-    { code: "TR", patterns: [/土耳其/i, /\bTurkey\b/i, /\bTR\b/i] },
-    { code: "AE", patterns: [/阿联酋/i, /\bUAE\b/i, /\bAE\b/i] },
-    { code: "TH", patterns: [/泰国/i, /\bThailand\b/i, /\bTH\b/i] },
-    { code: "VN", patterns: [/越南/i, /\bVietnam\b/i, /\bVN\b/i] },
-    { code: "MY", patterns: [/马来西亚/i, /\bMalaysia\b/i, /\bMY\b/i] },
-    { code: "ID", patterns: [/印度尼西亚/i, /印尼/i, /\bIndonesia\b/i, /\bID\b/i] },
-    { code: "PH", patterns: [/菲律宾/i, /\bPhilippines\b/i, /\bPH\b/i] },
-    { code: "CH", patterns: [/瑞士/i, /\bSwitzerland\b/i] },
-    { code: "IT", patterns: [/意大利/i, /\bItaly\b/i] },
-    { code: "ES", patterns: [/西班牙/i, /\bSpain\b/i] },
-    { code: "SE", patterns: [/瑞典/i, /\bSweden\b/i] },
-    { code: "NO", patterns: [/挪威/i, /\bNorway\b/i] },
-    { code: "FI", patterns: [/芬兰/i, /\bFinland\b/i] },
-    { code: "IE", patterns: [/爱尔兰/i, /\bIreland\b/i] },
-    { code: "BR", patterns: [/巴西/i, /\bBrazil\b/i] },
-    { code: "MX", patterns: [/墨西哥/i, /\bMexico\b/i] }
+  const COUNTRY_RULES = [
+    { code: "HK", country: "香港", patterns: [/香港/i, /hong\s*kong/i, /\bhk\b/i] },
+    { code: "JP", country: "日本", patterns: [/日本/i, /japan/i, /tokyo/i, /osaka/i, /saitama/i, /\bjp\b/i] },
+    { code: "KR", country: "韩国", patterns: [/韩国/i, /南韩/i, /korea/i, /seoul/i, /\bkr\b/i] },
+    { code: "TW", country: "台湾", patterns: [/台湾/i, /台灣/i, /taiwan/i, /taipei/i, /\btw\b/i] },
+    { code: "SG", country: "新加坡", patterns: [/新加坡/i, /singapore/i, /\bsg\b/i] },
+    { code: "US", country: "美国", patterns: [/美国/i, /美國/i, /united\s*states/i, /usa/i, /america/i, /los\s*angeles/i, /san\s*francisco/i, /new\s*york/i, /seattle/i, /\bus\b/i] },
+    { code: "GB", country: "英国", patterns: [/英国/i, /英國/i, /united\s*kingdom/i, /great\s*britain/i, /london/i, /manchester/i, /\buk\b/i] },
+    { code: "CA", country: "加拿大", patterns: [/加拿大/i, /canada/i, /toronto/i, /vancouver/i, /montreal/i, /\bca\b/i] },
+    { code: "DE", country: "德国", patterns: [/德国/i, /德國/i, /germany/i, /frankfurt/i, /berlin/i, /\bde\b/i] },
+    { code: "FR", country: "法国", patterns: [/法国/i, /法國/i, /france/i, /paris/i, /\bfr\b/i] },
+    { code: "NL", country: "荷兰", patterns: [/荷兰/i, /荷蘭/i, /netherlands/i, /holland/i, /amsterdam/i, /\bnl\b/i] },
+    { code: "CH", country: "瑞士", patterns: [/瑞士/i, /switzerland/i, /zurich/i, /geneva/i, /\bch\b/i] },
+    { code: "AU", country: "澳大利亚", patterns: [/澳大利亚/i, /澳洲/i, /australia/i, /sydney/i, /melbourne/i, /\bau\b/i] },
+    { code: "NZ", country: "新西兰", patterns: [/新西兰/i, /new\s*zealand/i, /auckland/i, /\bnz\b/i] },
+    { code: "MY", country: "马来西亚", patterns: [/马来西亚/i, /malaysia/i, /kuala\s*lumpur/i, /\bmy\b/i] },
+    { code: "TH", country: "泰国", patterns: [/泰国/i, /泰國/i, /thailand/i, /bangkok/i, /\bth\b/i] },
+    { code: "VN", country: "越南", patterns: [/越南/i, /vietnam/i, /hanoi/i, /ho\s*chi\s*minh/i, /\bvn\b/i] },
+    { code: "ID", country: "印度尼西亚", patterns: [/印度尼西亚/i, /印尼/i, /indonesia/i, /jakarta/i, /\bid\b/i] },
+    { code: "PH", country: "菲律宾", patterns: [/菲律宾/i, /菲律賓/i, /philippines/i, /manila/i, /\bph\b/i] },
+    { code: "IN", country: "印度", patterns: [/印度/i, /india/i, /mumbai/i, /delhi/i, /bengaluru/i] },
+    { code: "RU", country: "俄罗斯", patterns: [/俄罗斯/i, /俄羅斯/i, /russia/i, /moscow/i, /\bru\b/i] },
+    { code: "UA", country: "乌克兰", patterns: [/乌克兰/i, /烏克蘭/i, /ukraine/i, /kyiv/i, /\bua\b/i] },
+    { code: "TR", country: "土耳其", patterns: [/土耳其/i, /turkey/i, /türkiye/i, /istanbul/i, /\btr\b/i] },
+    { code: "AE", country: "阿联酋", patterns: [/阿联酋/i, /阿聯酋/i, /united\s*arab\s*emirates/i, /dubai/i, /\bae\b/i] },
+    { code: "IL", country: "以色列", patterns: [/以色列/i, /israel/i, /tel\s*aviv/i, /\bil\b/i] },
+    { code: "SA", country: "沙特阿拉伯", patterns: [/沙特/i, /saudi\s*arabia/i, /riyadh/i, /\bsa\b/i] },
+    { code: "BR", country: "巴西", patterns: [/巴西/i, /brazil/i, /sao\s*paulo/i, /\bbr\b/i] },
+    { code: "AR", country: "阿根廷", patterns: [/阿根廷/i, /argentina/i, /buenos\s*aires/i, /\bar\b/i] },
+    { code: "MX", country: "墨西哥", patterns: [/墨西哥/i, /mexico/i, /\bmx\b/i] },
+    { code: "ES", country: "西班牙", patterns: [/西班牙/i, /spain/i, /madrid/i, /barcelona/i, /\bes\b/i] },
+    { code: "IT", country: "意大利", patterns: [/意大利/i, /義大利/i, /italy/i, /milan/i, /rome/i] },
+    { code: "SE", country: "瑞典", patterns: [/瑞典/i, /sweden/i, /stockholm/i, /\bse\b/i] },
+    { code: "NO", country: "挪威", patterns: [/挪威/i, /norway/i, /oslo/i] },
+    { code: "FI", country: "芬兰", patterns: [/芬兰/i, /芬蘭/i, /finland/i, /helsinki/i, /\bfi\b/i] },
+    { code: "DK", country: "丹麦", patterns: [/丹麦/i, /丹麥/i, /denmark/i, /copenhagen/i, /\bdk\b/i] },
+    { code: "PL", country: "波兰", patterns: [/波兰/i, /波蘭/i, /poland/i, /warsaw/i, /\bpl\b/i] },
+    { code: "CZ", country: "捷克", patterns: [/捷克/i, /czech/i, /prague/i, /\bcz\b/i] },
+    { code: "AT", country: "奥地利", patterns: [/奥地利/i, /奧地利/i, /austria/i, /vienna/i, /\bat\b/i] },
+    { code: "BE", country: "比利时", patterns: [/比利时/i, /比利時/i, /belgium/i, /brussels/i, /\bbe\b/i] },
+    { code: "IE", country: "爱尔兰", patterns: [/爱尔兰/i, /愛爾蘭/i, /ireland/i, /dublin/i, /\bie\b/i] },
+    { code: "PT", country: "葡萄牙", patterns: [/葡萄牙/i, /portugal/i, /lisbon/i, /\bpt\b/i] },
+    { code: "GR", country: "希腊", patterns: [/希腊/i, /希臘/i, /greece/i, /athens/i, /\bgr\b/i] },
+    { code: "RO", country: "罗马尼亚", patterns: [/罗马尼亚/i, /羅馬尼亞/i, /romania/i, /bucharest/i, /\bro\b/i] },
+    { code: "BG", country: "保加利亚", patterns: [/保加利亚/i, /保加利亞/i, /bulgaria/i, /sofia/i, /\bbg\b/i] },
+    { code: "IS", country: "冰岛", patterns: [/冰岛/i, /冰島/i, /iceland/i, /reykjavik/i, /\bis\b/i] },
+    { code: "ZA", country: "南非", patterns: [/南非/i, /south\s*africa/i, /johannesburg/i, /\bza\b/i] },
+    { code: "EG", country: "埃及", patterns: [/埃及/i, /egypt/i, /cairo/i, /\beg\b/i] },
+    { code: "NG", country: "尼日利亚", patterns: [/尼日利亚/i, /尼日利亞/i, /nigeria/i, /lagos/i, /\bng\b/i] },
+    { code: "KE", country: "肯尼亚", patterns: [/肯尼亚/i, /肯尼亞/i, /kenya/i, /nairobi/i, /\bke\b/i] },
+    { code: "CL", country: "智利", patterns: [/智利/i, /chile/i, /santiago/i, /\bcl\b/i] },
+    { code: "CO", country: "哥伦比亚", patterns: [/哥伦比亚/i, /哥倫比亞/i, /colombia/i, /bogota/i, /\bco\b/i] },
+    { code: "KZ", country: "哈萨克斯坦", patterns: [/哈萨克斯坦/i, /哈薩克斯坦/i, /kazakhstan/i, /almaty/i, /\bkz\b/i] },
+    { code: "PK", country: "巴基斯坦", patterns: [/巴基斯坦/i, /pakistan/i, /karachi/i, /\bpk\b/i] },
+    { code: "BD", country: "孟加拉国", patterns: [/孟加拉/i, /bangladesh/i, /dhaka/i, /\bbd\b/i] },
+    { code: "LK", country: "斯里兰卡", patterns: [/斯里兰卡/i, /斯里蘭卡/i, /sri\s*lanka/i, /colombo/i, /\blk\b/i] },
+    { code: "NP", country: "尼泊尔", patterns: [/尼泊尔/i, /尼泊爾/i, /nepal/i, /kathmandu/i, /\bnp\b/i] },
+    { code: "KH", country: "柬埔寨", patterns: [/柬埔寨/i, /cambodia/i, /phnom\s*penh/i, /\bkh\b/i] },
+    { code: "LA", country: "老挝", patterns: [/老挝/i, /老撾/i, /laos/i, /vientiane/i, /\bla\b/i] },
+    { code: "MM", country: "缅甸", patterns: [/缅甸/i, /緬甸/i, /myanmar/i, /yangon/i, /\bmm\b/i] },
+    { code: "MO", country: "澳门", patterns: [/澳门/i, /澳門/i, /macao/i, /macau/i, /\bmo\b/i] },
+    { code: "XK", country: "科索沃", patterns: [/科索沃/i, /kosovo/i, /\bxk\b/i] }
   ];
 
-  const detectCountryFromText = text => {
-    text = cleanText(text);
+  const detectCountryInText = (value) => {
+    const text = safeString(value);
+    if (!text) return null;
 
-    if (!text) return "";
-
-    for (const item of COUNTRY_KEYWORDS) {
-      if (item.patterns.some(pattern => pattern.test(text))) {
-        return item.code;
+    const flags = text.match(/[\uD83C][\uDDE6-\uDDFF][\uD83C][\uDDE6-\uDDFF]/g);
+    if (flags) {
+      for (const flag of flags) {
+        const code = flagToCountryCode(flag);
+        if (code) {
+          const known = COUNTRY_RULES.find(item => item.code === code);
+          return {
+            countryCode: code,
+            country: known ? known.country : "",
+            flag: countryCodeToFlag(code) || flag
+          };
+        }
       }
     }
 
-    return "";
-  };
+    let best = null;
+    let bestIndex = Infinity;
 
-  // =========================================================
-  // 5. 节点名称解析
-  // =========================================================
-
-  /**
-   * 示例：
-   *
-   * Solare01-us
-   * name        = Solare01
-   * countryCode = US
-   *
-   * Solare01-jp
-   * name        = Solare01
-   * countryCode = JP
-   *
-   * Solare-us
-   * name        = Solare
-   * countryCode = US
-   *
-   * 重要：
-   * 不删除节点名称末尾数字。
-   * 自动重复编号在后续独立生成。
-   */
-
-  const parseFragment = fragment => {
-    let raw = safeDecode(cleanText(fragment));
-
-    raw = raw.replace(/^#+/, "").trim();
-
-    if (!raw) {
-      return {
-        name: "未命名节点",
-        countryCode: ""
-      };
+    for (const rule of COUNTRY_RULES) {
+      for (const pattern of rule.patterns) {
+        const match = pattern.exec(text);
+        if (match && match.index < bestIndex) {
+          bestIndex = match.index;
+          best = rule;
+        }
+      }
     }
 
-    // 只使用第一个 - 作为分界
-    const dashIndex = raw.indexOf("-");
-
-    let rawName = raw;
-    let suffix = "";
-
-    if (dashIndex >= 0) {
-      rawName = raw.substring(0, dashIndex);
-      suffix = raw.substring(dashIndex + 1);
-    }
-
-    // 从后缀第一个分段提取两位国家代码
-    const suffixMatch = suffix.match(/^([a-z]{2})(?:[-_]|$)/i);
-
-    const countryCode = suffixMatch
-      ? normalizeCountryCode(suffixMatch[1])
-      : "";
-
-    // 完整保留原始节点名称，包括末尾数字
-    let name = cleanText(rawName);
-
-    name = name.replace(
-      /^[\s|丨\-_,;]+|[\s|丨\-_,;]+$/g,
-      ""
-    );
-
-    name = name.replace(/\s+/g, " ").trim();
-
-    if (!name) {
-      name = "未命名节点";
-    }
+    if (!best) return null;
 
     return {
-      name,
-      countryCode
+      countryCode: best.code,
+      country: best.country,
+      flag: countryCodeToFlag(best.code) || "🌍"
     };
   };
 
-  // =========================================================
-  // 6. 提取 URI
-  // =========================================================
+  const detectFallbackCountry = (proxy) => {
+    const sources = [
+      proxy && proxy.name,
+      proxy && proxy.server,
+      proxy && proxy.sni,
+      proxy && proxy.host
+    ];
 
-  const collectStrings = (obj, output = [], depth = 0) => {
-    if (depth > 6 || obj === null || obj === undefined) {
-      return output;
+    for (const source of sources) {
+      const result = detectCountryInText(source);
+      if (result) return result;
     }
 
-    if (typeof obj === "string") {
-      output.push(obj);
-      return output;
+    return {
+      countryCode: "",
+      country: "其他",
+      flag: "🌍"
+    };
+  };
+
+
+  // ============================================================
+  // 3. 节点名称提取与清理
+  // ============================================================
+
+  const stripLeadingCountryFlags = (value) => {
+    return safeString(value)
+      .replace(/^(?:\s*[\uD83C][\uDDE6-\uDDFF][\uD83C][\uDDE6-\uDDFF]\s*)+/, "")
+      .trim();
+  };
+
+  const extractNodeName = (proxy) => {
+    const rawName = decodeURIComponentSafe(proxy && proxy.name).trim();
+    if (!rawName) return "Node";
+
+    let candidate = rawName;
+    const hashIndex = rawName.indexOf("#");
+
+    if (hashIndex !== -1) {
+      candidate = rawName.slice(hashIndex + 1).trim();
+      const dashIndex = candidate.indexOf("-");
+      if (dashIndex > 0) {
+        candidate = candidate.slice(0, dashIndex).trim();
+      }
+    } else {
+      candidate = candidate
+        .replace(/^(?:hysteria2|hy2|vless|vmess|trojan|ss|ssr|tuic|anytls|wireguard|wg)\s*:\/\/\s*/i, "")
+        .replace(/^(?:hysteria2|hy2|vless|vmess|trojan|ss|ssr|tuic|anytls|wireguard|wg)\s+/i, "")
+        .trim();
     }
 
-    if (Array.isArray(obj)) {
-      for (const item of obj) {
-        collectStrings(item, output, depth + 1);
+    candidate = stripLeadingCountryFlags(candidate)
+      .replace(/^[\s丨|｜:：,，/]+/, "")
+      .replace(/[\s丨|｜]+$/, "")
+      .trim();
+
+    return candidate || "Node";
+  };
+
+
+  // ============================================================
+  // 4. IPv4 / IPv6 解析、标准化与公网地址过滤
+  // ============================================================
+
+  const stripIPDecorations = (value) => {
+    let ip = safeString(value);
+    if (!ip) return "";
+
+    const bracketMatch = ip.match(/^\[([^\]]+)\](?::\d+)?$/);
+    if (bracketMatch) ip = bracketMatch[1];
+
+    const ipv4PortMatch = ip.match(/^((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$/);
+    if (ipv4PortMatch) ip = ipv4PortMatch[1];
+
+    const zoneIndex = ip.indexOf("%");
+    if (zoneIndex !== -1) ip = ip.slice(0, zoneIndex);
+
+    return ip.trim();
+  };
+
+  const parseIPv4 = (value) => {
+    const ip = stripIPDecorations(value);
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return null;
+
+    const parts = ip.split(".").map(Number);
+    if (parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+      return null;
+    }
+
+    return parts;
+  };
+
+  const isValidIPv4 = (ip) => !!parseIPv4(ip);
+
+  const parseIPv6 = (value) => {
+    if (typeof value !== "string") return null;
+
+    let ip = stripIPDecorations(value).toLowerCase();
+    if (!ip || ip.indexOf(":") === -1) return null;
+
+    if (ip.includes(".")) {
+      const lastColon = ip.lastIndexOf(":");
+      if (lastColon < 0) return null;
+
+      const ipv4 = ip.slice(lastColon + 1);
+      const octets = parseIPv4(ipv4);
+      if (!octets) return null;
+
+      const high = ((octets[0] << 8) | octets[1]).toString(16);
+      const low = ((octets[2] << 8) | octets[3]).toString(16);
+      ip = ip.slice(0, lastColon + 1) + high + ":" + low;
+    }
+
+    const compressionIndex = ip.indexOf("::");
+    if (compressionIndex !== -1 && compressionIndex !== ip.lastIndexOf("::")) {
+      return null;
+    }
+
+    let groups;
+
+    if (compressionIndex !== -1) {
+      const leftText = ip.slice(0, compressionIndex);
+      const rightText = ip.slice(compressionIndex + 2);
+      const left = leftText ? leftText.split(":") : [];
+      const right = rightText ? rightText.split(":") : [];
+
+      if ([...left, ...right].some(part => !/^[0-9a-f]{1,4}$/.test(part))) {
+        return null;
       }
 
-      return output;
-    }
+      const missing = 8 - left.length - right.length;
+      if (missing < 1) return null;
 
-    if (typeof obj === "object") {
-      for (const value of Object.values(obj)) {
-        collectStrings(value, output, depth + 1);
+      groups = [
+        ...left,
+        ...Array(missing).fill("0"),
+        ...right
+      ];
+    } else {
+      groups = ip.split(":");
+      if (
+        groups.length !== 8 ||
+        groups.some(part => !/^[0-9a-f]{1,4}$/.test(part))
+      ) {
+        return null;
       }
     }
 
+    if (groups.length !== 8) return null;
+    return groups.map(part => part.padStart(4, "0"));
+  };
+
+  const normalizeIP = (value) => {
+    const ip = stripIPDecorations(value);
+    const ipv4 = parseIPv4(ip);
+
+    if (ipv4) return ipv4.join(".");
+
+    const groups = parseIPv6(ip);
+    if (!groups) return "";
+
+    const values = groups.map(part => parseInt(part, 16));
+    const isIPv4Mapped =
+      values.slice(0, 5).every(value => value === 0) &&
+      values[5] === 0xffff;
+
+    if (isIPv4Mapped) {
+      const a = values[6] >> 8;
+      const b = values[6] & 0xff;
+      const c = values[7] >> 8;
+      const d = values[7] & 0xff;
+      return `${a}.${b}.${c}.${d}`;
+    }
+
+    return groups.join(":");
+  };
+
+  const ipv4ToNumber = (ip) => {
+    const parts = parseIPv4(ip);
+    if (!parts) return null;
+    return parts.reduce((result, part) => result * 256 + part, 0) >>> 0;
+  };
+
+  const ipv4InCIDR = (ip, cidr) => {
+    const parts = cidr.split("/");
+    const network = ipv4ToNumber(parts[0]);
+    const address = ipv4ToNumber(ip);
+    const bits = Number(parts[1]);
+
+    if (network === null || address === null || !Number.isInteger(bits)) return false;
+
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return (address & mask) >>> 0 === (network & mask) >>> 0;
+  };
+
+  const IPV4_NON_PUBLIC_CIDRS = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4"
+  ];
+
+  const isPublicIPv4 = (ip) => {
+    if (!isValidIPv4(ip)) return false;
+    return !IPV4_NON_PUBLIC_CIDRS.some(cidr => ipv4InCIDR(ip, cidr));
+  };
+
+  const ipv6StartsWith = (values, prefixGroups) => {
+    return prefixGroups.every((value, index) => values[index] === value);
+  };
+
+  const isPublicIPv6 = (ip) => {
+    const groups = parseIPv6(ip);
+    if (!groups) return false;
+
+    const values = groups.map(part => parseInt(part, 16));
+    const first = values[0];
+
+    if (first < 0x2000 || first > 0x3fff) return false;
+
+    if (ipv6StartsWith(values, [0x2001, 0x0db8])) return false;
+    if (ipv6StartsWith(values, [0x2001, 0x0000])) return false;
+    if (values[0] === 0x2001 && values[1] === 0x0002) return false;
+    if (values[0] === 0x2001 && (values[1] & 0xfff0) === 0x0010) return false;
+    if (values[0] === 0x2001 && (values[1] & 0xfff0) === 0x0020) return false;
+    if (values[0] === 0x3fff && (values[1] & 0xf000) === 0x0000) return false;
+
+    return true;
+  };
+
+  const isGeoIPEligibleIP = (ip) => {
+    const normalized = normalizeIP(ip);
+    if (!normalized) return false;
+
+    if (isValidIPv4(normalized)) return isPublicIPv4(normalized);
+    return isPublicIPv6(normalized);
+  };
+
+  const formatShortAddress = (rawAddress) => {
+    const normalized = normalizeIP(rawAddress);
+    if (!normalized) {
+      const host = safeString(rawAddress);
+      if (!host) return "unknown";
+      return host.length > 28
+        ? `${host.slice(0, 13)}..${host.slice(-10)}`
+        : host;
+    }
+
+    if (isValidIPv4(normalized)) {
+      const parts = normalized.split(".");
+      return `${parts[0]}*${parts[3]}`;
+    }
+
+    const groups = parseIPv6(normalized);
+    if (!groups) return normalized;
+
+    const shortGroup = (group) => group.replace(/^0+/, "") || "0";
+    return `${shortGroup(groups[0])}:${shortGroup(groups[7])}`;
+  };
+
+
+  // ============================================================
+  // 5. 为节点选择 GeoIP 查询地址
+  // ============================================================
+
+  const flattenIPValues = (value, output = []) => {
+    if (value === undefined || value === null || value === "") return output;
+
+    if (Array.isArray(value)) {
+      for (const item of value) flattenIPValues(item, output);
+      return output;
+    }
+
+    if (typeof value === "object") {
+      if (value.ip) flattenIPValues(value.ip, output);
+      else if (value.address) flattenIPValues(value.address, output);
+      return output;
+    }
+
+    const text = safeString(value);
+    if (text) output.push(text);
     return output;
   };
 
-  const PROTOCOL_REGEX =
-    /^(?:ss|ssr|vmess|vless|trojan|hysteria2?|tuic|socks5?|http|https):\/\//i;
+  const getProxyAddressInfo = (proxy) => {
+    const rawServer = safeString(proxy && proxy.server);
+    const directIP = normalizeIP(rawServer);
 
-  const extractURI = proxy => {
-    const strings = collectStrings(proxy);
-
-    return strings.find(value =>
-      PROTOCOL_REGEX.test(cleanText(value))
-    ) || "";
-  };
-
-  const extractURIFragment = uri => {
-    if (!uri) return "";
-
-    const index = uri.lastIndexOf("#");
-
-    if (index < 0) return "";
-
-    return safeDecode(uri.substring(index + 1)).trim();
-  };
-
-  // =========================================================
-  // 7. 获取节点名称
-  // =========================================================
-
-  const extractNodeInfo = proxy => {
-    const uri = extractURI(proxy);
-    const fragment = extractURIFragment(uri);
-
-    if (fragment) {
-      return parseFragment(fragment);
+    if (directIP) {
+      return {
+        lookupIP: isGeoIPEligibleIP(directIP) ? directIP : "",
+        displayAddress: directIP,
+        isDomain: false
+      };
     }
 
-    // URI fragment 不存在时使用 Sub-Store 常见字段
-    const candidates = [
-      proxy.remarks,
-      proxy.remark,
-      proxy.tag,
-      proxy.displayName,
-      proxy.nodeName,
-      proxy.alias,
-      proxy.name,
-      proxy.ps
-    ];
+    if (QUERY_RESOLVED_DOMAIN_IP && proxy && proxy._resolved !== false) {
+      const resolvedCandidates = [];
+      flattenIPValues(proxy._IP, resolvedCandidates);
+      flattenIPValues(proxy._IPv4, resolvedCandidates);
+      flattenIPValues(proxy._IPv6, resolvedCandidates);
+      flattenIPValues(proxy._resolved_ips, resolvedCandidates);
 
-    for (const candidate of candidates) {
-      const value = cleanText(candidate);
+      const uniqueCandidates = [...new Set(
+        resolvedCandidates.map(normalizeIP).filter(Boolean)
+      )];
 
-      if (!value) continue;
-
-      if (/^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?$/.test(value)) {
-        continue;
+      for (const candidate of uniqueCandidates) {
+        if (isGeoIPEligibleIP(candidate)) {
+          return {
+            lookupIP: candidate,
+            displayAddress: candidate,
+            isDomain: true
+          };
+        }
       }
-
-      if (/^[0-9a-f:]+$/i.test(value) && value.includes(":")) {
-        continue;
-      }
-
-      return parseFragment(value);
     }
 
     return {
-      name: "未命名节点",
-      countryCode: ""
+      lookupIP: "",
+      displayAddress: rawServer || "unknown",
+      isDomain: true
     };
   };
 
-  // =========================================================
-  // 8. 提取服务器 IP 或域名
-  // =========================================================
 
-  const extractServerFromURI = uri => {
-    if (!uri) return "";
+  // ============================================================
+  // 6. GeoIP HTTP、响应解析与缓存
+  // ============================================================
 
-    let text = uri.trim();
+  const geoipCache = new Map();
 
-    text = text.split("#")[0];
-    text = text.split("?")[0];
+  const http =
+    typeof $substore !== "undefined" &&
+    $substore &&
+    $substore.http
+      ? $substore.http
+      : null;
 
-    const atIndex = text.lastIndexOf("@");
+  const parseHTTPResponse = (response, providerName) => {
+    const statusCode = Number(response && response.statusCode);
 
-    if (atIndex >= 0) {
-      text = text.substring(atIndex + 1);
-    } else {
-      text = text.replace(/^[a-z0-9+.-]+:\/\//i, "");
-
-      if (text.includes("@")) {
-        text = text.substring(text.lastIndexOf("@") + 1);
-      }
+    if (Number.isFinite(statusCode) && statusCode > 0 && (statusCode < 200 || statusCode >= 300)) {
+      throw new Error(`${providerName} HTTP ${statusCode}`);
     }
 
-    text = text.split("/")[0];
+    let body = response && response.body !== undefined
+      ? response.body
+      : response;
 
-    // IPv6：[2607:e0c0:6:4::102]:25736
-    const ipv6Match = text.match(
-      /^\[([0-9a-f:]+)\](?::\d+)?$/i
-    );
-
-    if (ipv6Match) {
-      return normalizeIP(ipv6Match[1]);
-    }
-
-    // IPv4: 1.2.3.4:443
-    const ipv4Match = text.match(
-      /^((?:\d{1,3}\.){3}\d{1,3})(?::\d+)?$/
-    );
-
-    if (ipv4Match) {
-      return normalizeIP(ipv4Match[1]);
-    }
-
-    const directIP = normalizeIP(text);
-
-    if (directIP) return directIP;
-
-    const domainMatch = text.match(
-      /^([a-z0-9.-]+)(?::\d+)?$/i
-    );
-
-    if (domainMatch) {
-      return domainMatch[1].toLowerCase();
-    }
-
-    return "";
-  };
-
-  const extractServer = proxy => {
-    const uri = extractURI(proxy);
-    const fromURI = extractServerFromURI(uri);
-
-    if (fromURI) return fromURI;
-
-    const candidates = [
-      proxy.server,
-      proxy.address,
-      proxy.host,
-      proxy.hostname,
-      proxy.ip
-    ];
-
-    for (const candidate of candidates) {
-      const value = cleanText(candidate);
-
-      if (!value) continue;
-
-      const ip = normalizeIP(value);
-
-      if (ip) return ip;
-
-      if (/^[a-z0-9.-]+$/i.test(value)) {
-        return value.toLowerCase();
-      }
-    }
-
-    return "";
-  };
-
-  // =========================================================
-  // 9. IP 简略显示
-  // =========================================================
-
-  const shortenIP = value => {
-    const ip = normalizeIP(value);
-
-    if (!ip) return "";
-
-    if (isIPv6(ip)) {
-      const parts = ip.split(":").filter(Boolean);
-
-      if (!parts.length) return "";
-
-      return `${parts[0]}..:${parts[parts.length - 1]}`;
-    }
-
-    if (isIPv4(ip)) {
-      const parts = ip.split(".");
-
-      return `${parts[0]}.${parts[1]}..${parts[3]}`;
-    }
-
-    return "";
-  };
-
-  // =========================================================
-  // 10. HTTP 请求
-  // =========================================================
-
-  const httpGet = (url, timeout = 5000) => {
-    return new Promise(resolve => {
-      let completed = false;
-      let timer = null;
-
-      const finish = value => {
-        if (completed) return;
-
-        completed = true;
-
-        if (timer) clearTimeout(timer);
-
-        resolve(value);
-      };
-
-      timer = setTimeout(() => finish(null), timeout);
-
-      const callback = (error, response, body) => {
-        if (error) {
-          finish(null);
-          return;
-        }
-
-        let result = body;
-
-        if (!result && response && response.body) {
-          result = response.body;
-        }
-
-        try {
-          if (typeof result === "string") {
-            finish(JSON.parse(result));
-          } else {
-            finish(result || null);
-          }
-        } catch {
-          finish(null);
-        }
-      };
-
+    if (typeof body === "string") {
       try {
-        if (
-          typeof $httpClient !== "undefined" &&
-          $httpClient &&
-          typeof $httpClient.get === "function"
-        ) {
-          $httpClient.get(
-            {
-              url,
-              timeout,
-              headers: {
-                "User-Agent": "Sub-Store-Rename/7.0",
-                "Accept": "application/json"
-              }
-            },
-            callback
-          );
+        body = JSON.parse(body);
+      } catch (error) {
+        throw new Error(`${providerName} 返回的不是有效 JSON`);
+      }
+    }
 
-          return;
-        }
+    if (
+      body &&
+      typeof body === "object" &&
+      body.data &&
+      typeof body.data === "object" &&
+      !body.country_code
+    ) {
+      body = body.data;
+    }
 
-        if (typeof fetch === "function") {
-          fetch(url)
-            .then(response => {
-              if (!response.ok) throw new Error("HTTP error");
-              return response.json();
-            })
-            .then(data => finish(data))
-            .catch(() => finish(null));
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new Error(`${providerName} 返回内容为空或格式错误`);
+    }
 
-          return;
-        }
+    return body;
+  };
 
-        finish(null);
-      } catch {
-        finish(null);
+  const requestJSON = async (url, providerName) => {
+    if (!http || typeof http.get !== "function") {
+      throw new Error("$substore.http.get 不可用");
+    }
+
+    const response = await http.get({
+      url,
+      timeout: GEOIP_TIMEOUT,
+      headers: {
+        "Accept": "application/json",
+        "User-Agent": "Sub-Store-IP-GeoIP-Rename/4.0"
       }
     });
+
+    return parseHTTPResponse(response, providerName);
   };
 
-  // =========================================================
-  // 11. 持久化缓存
-  // =========================================================
+  const normalizeGeoData = (countryCode, country, flag) => {
+    const code = safeString(countryCode).toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return null;
 
-  const memoryCache = new Map();
-  const pendingGeoIP = new Map();
-  const pendingDNS = new Map();
+    const generatedFlag = countryCodeToFlag(code);
+    const resolvedFlag =
+      (typeof flag === "string" && flag.trim()) ||
+      generatedFlag ||
+      "🌍";
 
-  const loadCache = () => {
+    return {
+      countryCode: code,
+      country: safeString(country),
+      flag: resolvedFlag
+    };
+  };
+
+  const readPersistentCache = (cacheKey) => {
     try {
-      if (
-        typeof $persistentStore !== "undefined" &&
-        $persistentStore &&
-        typeof $persistentStore.read === "function"
-      ) {
-        const raw = $persistentStore.read(CONFIG.CACHE_KEY);
+      if (typeof scriptResourceCache === "undefined" || !scriptResourceCache) {
+        return null;
+      }
 
-        if (!raw) return;
+      const cached = scriptResourceCache.get(cacheKey);
+      if (cached === undefined || cached === null || cached === "") return null;
 
-        const parsed = JSON.parse(raw);
-
-        if (parsed && typeof parsed === "object") {
-          for (const [key, value] of Object.entries(parsed)) {
-            memoryCache.set(key, value);
-          }
+      let data = cached;
+      if (typeof cached === "string") {
+        try {
+          data = JSON.parse(cached);
+        } catch (error) {
+          data = { countryCode: cached };
         }
       }
-    } catch {
-      // 忽略缓存读取错误
-    }
-  };
 
-  const saveCache = () => {
-    try {
-      if (
-        typeof $persistentStore !== "undefined" &&
-        $persistentStore &&
-        typeof $persistentStore.write === "function"
-      ) {
-        const data = {};
+      if (!data || typeof data !== "object") return null;
 
-        for (const [key, value] of memoryCache.entries()) {
-          data[key] = value;
-        }
-
-        $persistentStore.write(
-          JSON.stringify(data),
-          CONFIG.CACHE_KEY
-        );
+      if (data.status === "failure") {
+        return { status: "failure", data: null };
       }
-    } catch {
-      // 忽略缓存写入错误
-    }
-  };
 
-  loadCache();
+      const rawGeoData = data.status === "success" && data.data
+        ? data.data
+        : data;
 
-  const getCache = key => {
-    const item = memoryCache.get(key);
-
-    if (!item) return null;
-
-    if (Date.now() - item.time > CONFIG.CACHE_TTL) {
-      memoryCache.delete(key);
-      return null;
-    }
-
-    return item.value;
-  };
-
-  const setCache = (key, value) => {
-    memoryCache.set(key, {
-      time: Date.now(),
-      value
-    });
-  };
-
-  // =========================================================
-  // 12. DNS 查询
-  // =========================================================
-
-  const resolveDomain = async domain => {
-    if (!CONFIG.DNS_ENABLE || !domain) return [];
-
-    domain = cleanText(domain).toLowerCase();
-
-    if (!domain || isIPv4(domain) || isIPv6(domain)) {
-      return [];
-    }
-
-    if (pendingDNS.has(domain)) {
-      return pendingDNS.get(domain);
-    }
-
-    const task = (async () => {
-      const cacheKey = `dns:${domain}`;
-      const cached = getCache(cacheKey);
-
-      if (cached) return cached;
-
-      const urls = [
-        `https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=A`,
-        `https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=AAAA`
-      ];
-
-      const responses = await Promise.all(
-        urls.map(url => httpGet(url, CONFIG.DNS_TIMEOUT))
+      const normalized = normalizeGeoData(
+        rawGeoData.countryCode || rawGeoData.country_code,
+        rawGeoData.country || "",
+        rawGeoData.flag || ""
       );
 
-      const ips = [];
+      return normalized
+        ? { status: "success", data: normalized }
+        : null;
+    } catch (error) {
+      return null;
+    }
+  };
 
-      for (const response of responses) {
-        if (!response || !Array.isArray(response.Answer)) {
-          continue;
-        }
-
-        for (const answer of response.Answer) {
-          const ip = normalizeIP(answer.data);
-
-          if (ip && isPublicIP(ip)) {
-            ips.push(ip);
-          }
-        }
+  const writePersistentCache = (cacheKey, value, ttl) => {
+    try {
+      if (typeof scriptResourceCache !== "undefined" && scriptResourceCache) {
+        scriptResourceCache.set(cacheKey, JSON.stringify(value), ttl);
       }
+    } catch (error) {}
+  };
 
-      const result = unique(ips);
 
-      if (result.length) {
-        setCache(cacheKey, result);
+  // ============================================================
+  // 7. GeoIP 主查询：IPWho.is
+  // ============================================================
+
+  const queryIPWho = async (ip) => {
+    const data = await requestJSON(`https://ipwho.is/${ip}`, "IPWho.is");
+
+    if (data.success === false) {
+      throw new Error(safeString(data.message) || "IPWho.is 查询失败");
+    }
+
+    const countryCode = safeString(
+      data.country_code || data.countryCode
+    ).toUpperCase();
+
+    if (!/^[A-Z]{2}$/.test(countryCode)) {
+      throw new Error("IPWho.is 未返回有效 country_code");
+    }
+
+    const apiFlag =
+      data.flag && typeof data.flag === "object"
+        ? data.flag.emoji
+        : "";
+
+    const result = normalizeGeoData(
+      countryCode,
+      data.country || "",
+      apiFlag
+    );
+
+    if (!result) throw new Error("IPWho.is 返回的国家/地区数据无效");
+    return result;
+  };
+
+
+  // ============================================================
+  // 8. IP.SB 备用查询（按请求启动间隔限速）
+  // ============================================================
+
+  let ipSbSlotQueue = Promise.resolve();
+  let ipSbNextStartAt = 0;
+
+  const waitForIPSBSlot = async () => {
+    let unlock;
+    const previous = ipSbSlotQueue;
+
+    ipSbSlotQueue = new Promise(resolve => {
+      unlock = resolve;
+    });
+
+    await previous;
+
+    const now = Date.now();
+    const waitMs = Math.max(0, ipSbNextStartAt - now);
+    if (waitMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+    }
+
+    ipSbNextStartAt = Date.now() + IPSB_MIN_INTERVAL;
+    unlock();
+  };
+
+  const queryIPSB = async (ip) => {
+    await waitForIPSBSlot();
+
+    const data = await requestJSON(`https://api.ip.sb/geoip/${ip}`, "IP.SB");
+
+    const countryCode = safeString(
+      data.country_code || data.countryCode || data.country_code2
+    ).toUpperCase();
+
+    if (!/^[A-Z]{2}$/.test(countryCode)) {
+      throw new Error("IP.SB 未返回有效 country_code");
+    }
+
+    const result = normalizeGeoData(
+      countryCode,
+      data.country || "",
+      ""
+    );
+
+    if (!result) throw new Error("IP.SB 返回的国家/地区数据无效");
+    return result;
+  };
+
+
+  // ============================================================
+  // 9. 统一 GeoIP 查询入口
+  // ============================================================
+
+  const getGeoData = async (ip) => {
+    const normalizedIP = normalizeIP(ip);
+
+    if (!normalizedIP || !isGeoIPEligibleIP(normalizedIP)) return null;
+
+    if (geoipCache.has(normalizedIP)) {
+      return geoipCache.get(normalizedIP);
+    }
+
+    const cacheKey = GEOIP_CACHE_PREFIX + normalizedIP;
+    const persistent = readPersistentCache(cacheKey);
+
+    if (persistent) {
+      const cachedValue = persistent.status === "success"
+        ? persistent.data
+        : null;
+      geoipCache.set(normalizedIP, cachedValue);
+      return cachedValue;
+    }
+
+    let result = null;
+
+    try {
+      result = await queryIPWho(normalizedIP);
+      log(`IPWho.is ${normalizedIP} -> ${result.countryCode} ${result.flag}`);
+    } catch (error) {
+      log(`IPWho.is 失败 ${normalizedIP}：${safeString(error && error.message || error)}`);
+    }
+
+    if (!result) {
+      try {
+        result = await queryIPSB(normalizedIP);
+        log(`IP.SB 备用成功 ${normalizedIP} -> ${result.countryCode} ${result.flag}`);
+      } catch (error) {
+        log(`IP.SB 备用失败 ${normalizedIP}：${safeString(error && error.message || error)}`);
       }
+    }
 
+    if (result) {
+      geoipCache.set(normalizedIP, result);
+      writePersistentCache(
+        cacheKey,
+        { status: "success", data: result },
+        GEOIP_CACHE_TTL
+      );
       return result;
-    })();
-
-    pendingDNS.set(domain, task);
-
-    try {
-      return await task;
-    } finally {
-      pendingDNS.delete(domain);
-    }
-  };
-
-  // =========================================================
-  // 13. IPWho.is 主查询
-  // =========================================================
-
-  const queryIPWho = async ip => {
-    const url =
-      `https://ipwho.is/${encodeURIComponent(ip)}`;
-
-    const result = await httpGet(url, CONFIG.IPWHO_TIMEOUT);
-
-    if (!result || result.success === false) {
-      return null;
     }
 
-    const code = normalizeCountryCode(
-      result.country_code || result.countryCode
+    geoipCache.set(normalizedIP, null);
+    writePersistentCache(
+      cacheKey,
+      { status: "failure" },
+      GEOIP_FAILURE_TTL
     );
-
-    if (!code) return null;
-
-    return {
-      code,
-      country: result.country || "",
-      source: "IPWho.is"
-    };
+    return null;
   };
 
-  // =========================================================
-  // 14. IP.SB 备用查询
-  // =========================================================
 
-  const queryIPSB = async ip => {
-    const url =
-      `https://api.ip.sb/geoip/${encodeURIComponent(ip)}`;
+  // ============================================================
+  // 10. 过滤信息节点、收集直连/解析 IP 并执行批量查询
+  // ============================================================
 
-    const result = await httpGet(url, CONFIG.IPSB_TIMEOUT);
+  const inputProxies = Array.isArray(proxies) ? proxies : [];
 
-    if (!result) return null;
+  const filteredProxies = inputProxies.filter(proxy => {
+    return proxy && typeof proxy === "object" && !nameClearRegex.test(safeString(proxy.name));
+  });
 
-    const code = normalizeCountryCode(
-      result.country_code || result.countryCode
-    );
+  const proxyAddressInfos = filteredProxies.map(getProxyAddressInfo);
 
-    if (!code) return null;
+  const uniqueIPs = [...new Set(
+    proxyAddressInfos
+      .map(info => info.lookupIP)
+      .filter(ip => ip && isGeoIPEligibleIP(ip))
+  )];
 
-    return {
-      code,
-      country: result.country || "",
-      source: "IP.SB"
-    };
-  };
+  const uncachedIPs = [];
+  for (const ip of uniqueIPs) {
+    const cacheKey = GEOIP_CACHE_PREFIX + ip;
+    const cached = readPersistentCache(cacheKey);
 
-  // =========================================================
-  // 15. GeoIP 查询与并发去重
-  // =========================================================
-
-  const queryGeoIP = async ip => {
-    ip = normalizeIP(ip);
-
-    if (!ip || !isPublicIP(ip)) return null;
-
-    const cacheKey = `geo:${ip}`;
-    const cached = getCache(cacheKey);
-
-    if (cached) return cached;
-
-    if (pendingGeoIP.has(ip)) {
-      return pendingGeoIP.get(ip);
+    if (cached) {
+      geoipCache.set(
+        ip,
+        cached.status === "success" ? cached.data : null
+      );
+    } else {
+      uncachedIPs.push(ip);
     }
+  }
 
-    const task = (async () => {
-      let result = await queryIPWho(ip);
+  const requestIPs = uncachedIPs.slice(0, GEOIP_MAX_UNIQUE_IPS);
+  const skippedIPCount = Math.max(0, uncachedIPs.length - requestIPs.length);
 
-      if (!result) {
-        result = await queryIPSB(ip);
-      }
+  log(`节点数 ${filteredProxies.length}；唯一公网 IP ${uniqueIPs.length}；缓存未命中 ${uncachedIPs.length}；本次查询 ${requestIPs.length}`);
 
-      if (result) {
-        setCache(cacheKey, result);
-        return result;
-      }
+  if (skippedIPCount > 0) {
+    log(`达到单次 GeoIP 查询上限，跳过 ${skippedIPCount} 个未缓存 IP；这些节点将使用原始名称/地区关键词兜底。`);
+  }
 
-      setCache(cacheKey, {
-        code: "",
-        country: "",
-        source: "failed"
-      });
+  for (let i = 0; i < requestIPs.length; i += GEOIP_CONCURRENCY) {
+    const batch = requestIPs.slice(i, i + GEOIP_CONCURRENCY);
+    await Promise.all(batch.map(ip => getGeoData(ip)));
+  }
 
-      return null;
-    })();
 
-    pendingGeoIP.set(ip, task);
+  // ============================================================
+  // 11. 生成基础名称
+  // ============================================================
 
-    try {
-      return await task;
-    } finally {
-      pendingGeoIP.delete(ip);
-    }
-  };
+  const namedProxies = filteredProxies.map((proxy, index) => {
+    const addressInfo = proxyAddressInfos[index];
+    const lookupIP = addressInfo.lookupIP;
 
-  // =========================================================
-  // 16. 并发控制
-  // =========================================================
+    const geoData = lookupIP
+      ? (geoipCache.get(lookupIP) || null)
+      : null;
 
-  const runWithConcurrency = async (
-    items,
-    concurrency,
-    worker
-  ) => {
-    const results = new Array(items.length);
-    let index = 0;
+    const fallbackCountry = detectFallbackCountry(proxy);
+    const country = geoData || fallbackCountry;
+    const flag = country && country.flag ? country.flag : "🌍";
 
-    const workers = Array.from(
-      {
-        length: Math.min(concurrency, items.length)
-      },
-      async () => {
-        while (true) {
-          const current = index++;
+    const nodeName = extractNodeName(proxy);
+    const shortAddress = formatShortAddress(addressInfo.displayAddress);
 
-          if (current >= items.length) break;
-
-          try {
-            results[current] = await worker(
-              items[current],
-              current
-            );
-          } catch {
-            results[current] = null;
-          }
-        }
-      }
-    );
-
-    await Promise.all(workers);
-
-    return results;
-  };
-
-  // =========================================================
-  // 17. 收集节点信息
-  // =========================================================
-
-  const nodeData = proxies.map((proxy, index) => {
-    const nodeInfo = extractNodeInfo(proxy);
-    const server = extractServer(proxy);
+    const baseName = `${flag} 自建丨${nodeName}丨${shortAddress}`;
 
     return {
       proxy,
-      index,
-      name: nodeInfo.name,
-      suffixCountry: nodeInfo.countryCode,
-      server,
-      ip: normalizeIP(server)
+      baseName,
+      nodeName,
+      flag,
+      shortAddress,
+      duplicateKey: lower(nodeName),
+      stableSortKey: [
+        normalizeIP(proxy.server || "") || lower(proxy.server),
+        safeString(proxy.port),
+        lower(proxy.type),
+        lower(proxy.sni),
+        lower(proxy.host),
+        safeString(proxy.uuid),
+        safeString(proxy.password),
+        safeString(proxy.token),
+        safeString(proxy.auth)
+      ].join("|")
     };
   });
 
-  // =========================================================
-  // 18. 域名解析
-  // =========================================================
 
-  const domains = unique(
-    nodeData
-      .filter(item => item.server && !normalizeIP(item.server))
-      .map(item => item.server)
-  );
+  // ============================================================
+  // 12. 严格重复节点名称编号：仅按节点名称判断，不把 IP 地址算进名称
+  // ============================================================
 
-  const domainResults = await runWithConcurrency(
-    domains,
-    CONFIG.DNS_CONCURRENCY,
-    async domain => ({
-      domain,
-      ips: await resolveDomain(domain)
-    })
-  );
-
-  const domainIPMap = new Map();
-
-  for (const result of domainResults) {
-    if (result) {
-      domainIPMap.set(result.domain, result.ips || []);
-    }
+  const groups = new Map();
+  for (const item of namedProxies) {
+    if (!groups.has(item.duplicateKey)) groups.set(item.duplicateKey, []);
+    groups.get(item.duplicateKey).push(item);
   }
 
-  for (const item of nodeData) {
-    if (!item.ip && item.server) {
-      const ips = domainIPMap.get(item.server) || [];
+  const reservedBaseNames = new Set(namedProxies.map(item => item.baseName));
+  const usedNames = new Set();
+  const finalNameByItem = new Map();
 
-      if (ips.length) {
-        item.ip =
-          ips.find(isIPv4) ||
-          ips.find(isIPv6) ||
-          "";
-      }
-    }
-  }
-
-  // =========================================================
-  // 19. GeoIP 查询
-  // =========================================================
-
-  const allIPs = unique(
-    nodeData
-      .map(item => item.ip)
-      .filter(ip => ip && isPublicIP(ip))
-  );
-
-  const geoResults = await runWithConcurrency(
-    allIPs,
-    CONFIG.GEOIP_CONCURRENCY,
-    async ip => ({
-      ip,
-      geo: await queryGeoIP(ip)
-    })
-  );
-
-  const geoMap = new Map();
-
-  for (const result of geoResults) {
-    if (result && result.geo) {
-      geoMap.set(result.ip, result.geo);
-    }
-  }
-
-  // =========================================================
-  // 20. 国家识别优先级
-  // =========================================================
-
-  const getCountryCode = item => {
-    // 第一优先级：节点名称中的国家后缀
-    if (item.suffixCountry) {
-      return item.suffixCountry;
-    }
-
-    // 第二优先级：服务器 IP 的 GeoIP 结果
-    const geo = item.ip ? geoMap.get(item.ip) : null;
-
-    if (geo && geo.code) {
-      return geo.code;
-    }
-
-    // 第三优先级：节点名称国家关键词
-    return detectCountryFromText(item.name);
+  const buildFinalName = (item, sequence) => {
+    const numberedNodeName = sequence
+      ? `${item.nodeName} ${String(sequence).padStart(2, "0")}`
+      : item.nodeName;
+    return `${item.flag} 自建丨${numberedNodeName}丨${item.shortAddress}`;
   };
 
-  // =========================================================
-  // 21. 独立生成重复编号
-  // =========================================================
+  // 唯一名称不添加编号。
+  for (const [duplicateKey, items] of groups.entries()) {
+    if (items.length === 1) {
+      const item = items[0];
+      finalNameByItem.set(item, item.baseName);
+      usedNames.add(item.baseName);
+    }
+  }
 
-  /**
-   * 以完整基础名称分组，不删除原始名称中的数字。
-   *
-   * Solare01-us -> 基础名称 Solare01
-   * Solare01-us -> 基础名称 Solare01
-   * Solare02-us -> 基础名称 Solare02
-   *
-   * 最终：
-   * Solare01 01
-   * Solare01 02
-   * Solare02 01
-   */
+  // 重复名称才编号，编号放在节点名称后、IP 简写前。
+  for (const [duplicateKey, items] of groups.entries()) {
+    if (items.length <= 1) continue;
 
-  const nameCounter = new Map();
+    const sortedItems = items.slice().sort((a, b) => {
+      if (a.stableSortKey < b.stableSortKey) return -1;
+      if (a.stableSortKey > b.stableSortKey) return 1;
+      return 0;
+    });
 
-  const numberedNodes = nodeData.map(item => {
-    const key = item.name.toLowerCase();
+    let sequence = 1;
 
-    const current = (nameCounter.get(key) || 0) + 1;
+    for (const item of sortedItems) {
+      let candidate = buildFinalName(item, sequence);
 
-    nameCounter.set(key, current);
+      while (usedNames.has(candidate) || reservedBaseNames.has(candidate)) {
+        sequence += 1;
+        candidate = buildFinalName(item, sequence);
+      }
 
-    return {
-      ...item,
-      duplicateNumber: String(current).padStart(2, "0")
-    };
-  });
+      finalNameByItem.set(item, candidate);
+      usedNames.add(candidate);
+      sequence += 1;
+    }
+  }
 
-  // =========================================================
-  // 22. 生成最终名称
-  // =========================================================
+  const outputNames = new Set();
 
-  const result = numberedNodes.map(item => {
-    const countryCode = getCountryCode(item);
+  return namedProxies.map(item => {
+    let finalName = finalNameByItem.get(item) || item.baseName;
 
-    // 只生成一个国旗
-    const flag = countryCodeToFlag(countryCode);
+    if (outputNames.has(finalName)) {
+      let sequence = 1;
+      let candidate = buildFinalName(item, sequence);
 
-    const ipText = CONFIG.SHOW_IP
-      ? shortenIP(item.ip)
-      : "";
+      while (outputNames.has(candidate) || reservedBaseNames.has(candidate)) {
+        sequence += 1;
+        candidate = buildFinalName(item, sequence);
+      }
 
-    // 保留原始节点名称，独立追加重复编号
-    const numberedName =
-      `${item.name} ${item.duplicateNumber}`;
-
-    let finalName = `${flag}${numberedName}`;
-
-    if (ipText) {
-      finalName += `${CONFIG.SEPARATOR}${ipText}`;
+      finalName = candidate;
     }
 
-    return {
-      ...item.proxy,
-      name: finalName,
-      remarks: finalName
-    };
+    outputNames.add(finalName);
+    item.proxy.name = finalName;
+    return item.proxy;
   });
-
-  // =========================================================
-  // 23. 保存缓存并返回
-  // =========================================================
-
-  saveCache();
-
-  return result;
 }
+
+console.log("Ultimate Sub-Store Rename Script（IPv4/IPv6 GeoIP + 严格重名编号版）加载完成");
