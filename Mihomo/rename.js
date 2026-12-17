@@ -3,16 +3,16 @@
  * Ultimate Sub-Store Rename Script
  *
  * 功能：
- * 1. 输出格式：国旗 自建丨节点名称丨简略地址
+ * 1. 输出格式：国旗节点名称丨简略 IP（无 IP 时仅输出国旗和节点名称）
  * 2. GeoIP 主查询 IPWho.is，失败后使用 IP.SB 备用
  * 3. 支持 IPv4、IPv6、IPv4-Mapped IPv6
  * 4. 过滤非公网/特殊用途地址，避免无效 GeoIP 请求
  * 5. 域名节点可使用 Sub-Store 已解析的 _IP / _IPv4 / _IPv6 / _resolved_ips
- * 6. 地区识别优先级：GeoIP > 原始节点名称 > server > SNI > Host
- * 7. 原始节点名称中的 #xxx-约定仍然支持，但不再无条件截断普通连字符
- * 8. IPv4 简写只保留首段和末段，以 * 连接
- * 9. IPv6 简写只保留首段和末段，以 : 连接
- * 10. 仅重复节点名称才编号，并预留天然名称避免冲突
+ * 6. 域名解析 IP 仅用于 GeoIP 国家识别，不显示在节点名称中
+ * 7. 地区识别优先级：GeoIP > 原始节点名称 > server > SNI > Host
+ * 8. 原始节点名称中的 #xxx-约定仍然支持，但不再无条件截断普通连字符
+ * 9. 简略地址提高区分度
+ * 10. 重名严格编号，并预留天然名称，避免编号覆盖其他节点名称
  * 11. 失败缓存、持久化缓存、并发控制、请求数量上限及 IP.SB 请求间隔控制
  */
 
@@ -456,13 +456,7 @@ async function operator(proxies = [], targetPlatform, context) {
 
   const formatShortAddress = (rawAddress) => {
     const normalized = normalizeIP(rawAddress);
-    if (!normalized) {
-      const host = safeString(rawAddress);
-      if (!host) return "unknown";
-      return host.length > 28
-        ? `${host.slice(0, 13)}..${host.slice(-10)}`
-        : host;
-    }
+    if (!normalized) return "";
 
     if (isValidIPv4(normalized)) {
       const parts = normalized.split(".");
@@ -470,10 +464,12 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     const groups = parseIPv6(normalized);
-    if (!groups) return normalized;
+    if (!groups) return "";
 
     const shortGroup = (group) => group.replace(/^0+/, "") || "0";
-    return `${shortGroup(groups[0])}:${shortGroup(groups[7])}`;
+    const first = shortGroup(groups[0]);
+    const last = shortGroup(groups[7]);
+    return `${first}:${last}`;
   };
 
 
@@ -504,6 +500,7 @@ async function operator(proxies = [], targetPlatform, context) {
     const rawServer = safeString(proxy && proxy.server);
     const directIP = normalizeIP(rawServer);
 
+    // server 本身是 IP：显示简略 IP。
     if (directIP) {
       return {
         lookupIP: isGeoIPEligibleIP(directIP) ? directIP : "",
@@ -512,6 +509,7 @@ async function operator(proxies = [], targetPlatform, context) {
       };
     }
 
+    // server 是域名：解析 IP 仅用于 GeoIP，不作为节点名称后缀。
     if (QUERY_RESOLVED_DOMAIN_IP && proxy && proxy._resolved !== false) {
       const resolvedCandidates = [];
       flattenIPValues(proxy._IP, resolvedCandidates);
@@ -527,7 +525,7 @@ async function operator(proxies = [], targetPlatform, context) {
         if (isGeoIPEligibleIP(candidate)) {
           return {
             lookupIP: candidate,
-            displayAddress: candidate,
+            displayAddress: "",
             isDomain: true
           };
         }
@@ -536,7 +534,7 @@ async function operator(proxies = [], targetPlatform, context) {
 
     return {
       lookupIP: "",
-      displayAddress: rawServer || "unknown",
+      displayAddress: "",
       isDomain: true
     };
   };
@@ -558,7 +556,11 @@ async function operator(proxies = [], targetPlatform, context) {
   const parseHTTPResponse = (response, providerName) => {
     const statusCode = Number(response && response.statusCode);
 
-    if (Number.isFinite(statusCode) && statusCode > 0 && (statusCode < 200 || statusCode >= 300)) {
+    if (
+      Number.isFinite(statusCode) &&
+      statusCode > 0 &&
+      (statusCode < 200 || statusCode >= 300)
+    ) {
       throw new Error(`${providerName} HTTP ${statusCode}`);
     }
 
@@ -574,103 +576,136 @@ async function operator(proxies = [], targetPlatform, context) {
       }
     }
 
-    if (
-      body &&
-      typeof body === "object" &&
-      body.data &&
-      typeof body.data === "object" &&
-      !body.country_code
-    ) {
-      body = body.data;
-    }
-
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      throw new Error(`${providerName} 返回内容为空或格式错误`);
+    if (!body || typeof body !== "object") {
+      throw new Error(`${providerName} 返回内容无效`);
     }
 
     return body;
   };
 
   const requestJSON = async (url, providerName) => {
-    if (!http || typeof http.get !== "function") {
-      throw new Error("$substore.http.get 不可用");
+    if (http && typeof http.get === "function") {
+      const response = await Promise.race([
+        http.get(url),
+        new Promise((_, reject) => {
+          setTimeout(() => reject(new Error(`${providerName} 请求超时`)), GEOIP_TIMEOUT);
+        })
+      ]);
+
+      return parseHTTPResponse(response, providerName);
     }
 
-    const response = await http.get({
-      url,
-      timeout: GEOIP_TIMEOUT,
-      headers: {
-        "Accept": "application/json",
-        "User-Agent": "Sub-Store-IP-GeoIP-Rename/4.0"
-      }
-    });
+    if (typeof $httpClient !== "undefined" && $httpClient) {
+      const response = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`${providerName} 请求超时`));
+        }, GEOIP_TIMEOUT);
 
-    return parseHTTPResponse(response, providerName);
+        $httpClient.get(
+          {
+            url,
+            timeout: GEOIP_TIMEOUT
+          },
+          (error, response, body) => {
+            clearTimeout(timer);
+
+            if (error) {
+              reject(error);
+              return;
+            }
+
+            resolve({
+              statusCode: response && response.statusCode,
+              body
+            });
+          }
+        );
+      });
+
+      return parseHTTPResponse(response, providerName);
+    }
+
+    throw new Error("当前运行环境没有可用的 HTTP 请求接口");
   };
 
   const normalizeGeoData = (countryCode, country, flag) => {
     const code = safeString(countryCode).toUpperCase();
     if (!/^[A-Z]{2}$/.test(code)) return null;
 
-    const generatedFlag = countryCodeToFlag(code);
-    const resolvedFlag =
-      (typeof flag === "string" && flag.trim()) ||
-      generatedFlag ||
-      "🌍";
+    const known = COUNTRY_RULES.find(item => item.code === code);
 
     return {
       countryCode: code,
-      country: safeString(country),
-      flag: resolvedFlag
+      country: safeString(country) || (known ? known.country : ""),
+      flag: countryCodeToFlag(code) || safeString(flag) || "🌍"
     };
   };
 
   const readPersistentCache = (cacheKey) => {
     try {
-      if (typeof scriptResourceCache === "undefined" || !scriptResourceCache) {
-        return null;
-      }
+      if (
+        typeof scriptResourceCache !== "undefined" &&
+        scriptResourceCache &&
+        typeof scriptResourceCache.get === "function"
+      ) {
+        const value = scriptResourceCache.get(cacheKey);
+        if (!value) return null;
 
-      const cached = scriptResourceCache.get(cacheKey);
-      if (cached === undefined || cached === null || cached === "") return null;
-
-      let data = cached;
-      if (typeof cached === "string") {
-        try {
-          data = JSON.parse(cached);
-        } catch (error) {
-          data = { countryCode: cached };
+        if (typeof value === "string") {
+          try {
+            return JSON.parse(value);
+          } catch (error) {
+            return null;
+          }
         }
+
+        return value;
       }
+    } catch (error) {}
 
-      if (!data || typeof data !== "object") return null;
+    try {
+      if (
+        typeof $persistentStore !== "undefined" &&
+        $persistentStore &&
+        typeof $persistentStore.read === "function"
+      ) {
+        const value = $persistentStore.read(cacheKey);
+        if (!value) return null;
 
-      if (data.status === "failure") {
-        return { status: "failure", data: null };
+        if (typeof value === "string") {
+          try {
+            return JSON.parse(value);
+          } catch (error) {
+            return null;
+          }
+        }
+
+        return value;
       }
+    } catch (error) {}
 
-      const rawGeoData = data.status === "success" && data.data
-        ? data.data
-        : data;
-
-      const normalized = normalizeGeoData(
-        rawGeoData.countryCode || rawGeoData.country_code,
-        rawGeoData.country || "",
-        rawGeoData.flag || ""
-      );
-
-      return normalized
-        ? { status: "success", data: normalized }
-        : null;
-    } catch (error) {
-      return null;
-    }
+    return null;
   };
 
   const writePersistentCache = (cacheKey, value, ttl) => {
     try {
-      if (typeof scriptResourceCache !== "undefined" && scriptResourceCache) {
+      if (
+        typeof scriptResourceCache !== "undefined" &&
+        scriptResourceCache &&
+        typeof scriptResourceCache.set === "function"
+      ) {
         scriptResourceCache.set(cacheKey, JSON.stringify(value), ttl);
+        return;
+      }
+    } catch (error) {}
+
+    try {
+      if (
+        typeof $persistentStore !== "undefined" &&
+        $persistentStore &&
+        typeof $persistentStore.write === "function"
+      ) {
+        $persistentStore.write(JSON.stringify(value), cacheKey);
       }
     } catch (error) {}
   };
@@ -831,7 +866,9 @@ async function operator(proxies = [], targetPlatform, context) {
   const inputProxies = Array.isArray(proxies) ? proxies : [];
 
   const filteredProxies = inputProxies.filter(proxy => {
-    return proxy && typeof proxy === "object" && !nameClearRegex.test(safeString(proxy.name));
+    return proxy &&
+      typeof proxy === "object" &&
+      !nameClearRegex.test(safeString(proxy.name));
   });
 
   const proxyAddressInfos = filteredProxies.map(getProxyAddressInfo);
@@ -843,6 +880,7 @@ async function operator(proxies = [], targetPlatform, context) {
   )];
 
   const uncachedIPs = [];
+
   for (const ip of uniqueIPs) {
     const cacheKey = GEOIP_CACHE_PREFIX + ip;
     const cached = readPersistentCache(cacheKey);
@@ -891,7 +929,9 @@ async function operator(proxies = [], targetPlatform, context) {
     const nodeName = extractNodeName(proxy);
     const shortAddress = formatShortAddress(addressInfo.displayAddress);
 
-    const baseName = `${flag} 自建丨${nodeName}丨${shortAddress}`;
+    const baseName = shortAddress
+      ? `${flag}${nodeName}丨${shortAddress}`
+      : `${flag}${nodeName}`;
 
     return {
       proxy,
@@ -916,12 +956,15 @@ async function operator(proxies = [], targetPlatform, context) {
 
 
   // ============================================================
-  // 12. 严格重复节点名称编号：仅按节点名称判断，不把 IP 地址算进名称
+  // 12. 严格重复名称编号：自然名称优先，编号不抢占自然名称
   // ============================================================
 
   const groups = new Map();
+
   for (const item of namedProxies) {
-    if (!groups.has(item.duplicateKey)) groups.set(item.duplicateKey, []);
+    if (!groups.has(item.duplicateKey)) {
+      groups.set(item.duplicateKey, []);
+    }
     groups.get(item.duplicateKey).push(item);
   }
 
@@ -933,7 +976,10 @@ async function operator(proxies = [], targetPlatform, context) {
     const numberedNodeName = sequence
       ? `${item.nodeName} ${String(sequence).padStart(2, "0")}`
       : item.nodeName;
-    return `${item.flag} 自建丨${numberedNodeName}丨${item.shortAddress}`;
+
+    return item.shortAddress
+      ? `${item.flag}${numberedNodeName}丨${item.shortAddress}`
+      : `${item.flag}${numberedNodeName}`;
   };
 
   // 唯一名称不添加编号。
@@ -945,7 +991,7 @@ async function operator(proxies = [], targetPlatform, context) {
     }
   }
 
-  // 重复名称才编号，编号放在节点名称后、IP 简写前。
+  // 重复名称才编号，按稳定字段排序。
   for (const [duplicateKey, items] of groups.entries()) {
     if (items.length <= 1) continue;
 
@@ -960,7 +1006,10 @@ async function operator(proxies = [], targetPlatform, context) {
     for (const item of sortedItems) {
       let candidate = buildFinalName(item, sequence);
 
-      while (usedNames.has(candidate) || reservedBaseNames.has(candidate)) {
+      while (
+        usedNames.has(candidate) ||
+        reservedBaseNames.has(candidate)
+      ) {
         sequence += 1;
         candidate = buildFinalName(item, sequence);
       }
@@ -971,6 +1020,7 @@ async function operator(proxies = [], targetPlatform, context) {
     }
   }
 
+  // 最后一层兜底：处理意外名称冲突。
   const outputNames = new Set();
 
   return namedProxies.map(item => {
@@ -980,7 +1030,10 @@ async function operator(proxies = [], targetPlatform, context) {
       let sequence = 1;
       let candidate = buildFinalName(item, sequence);
 
-      while (outputNames.has(candidate) || reservedBaseNames.has(candidate)) {
+      while (
+        outputNames.has(candidate) ||
+        reservedBaseNames.has(candidate)
+      ) {
         sequence += 1;
         candidate = buildFinalName(item, sequence);
       }
@@ -994,4 +1047,4 @@ async function operator(proxies = [], targetPlatform, context) {
   });
 }
 
-console.log("Ultimate Sub-Store Rename Script（IPv4/IPv6 GeoIP + 严格重名编号版）加载完成");
+console.log("Ultimate Sub-Store Rename Script（IPv4/IPv6 GeoIP + 域名不显示 IP + 严格重名编号版）加载完成");
