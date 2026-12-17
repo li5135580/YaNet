@@ -1535,7 +1535,7 @@ function main(config) {
     name: '默认节点',
     type: 'fallback',
     proxies: defaultCandidates,
-    icon: 'https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Proxy.png'
+    icon: 'https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Auto.png'
   }
 
   functionalGroups.push(defaultNodeGroup)
@@ -1547,7 +1547,7 @@ function main(config) {
       name: '家宽住宅',
       type: 'url-test',
       tolerance: 0,
-      icon: 'https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Global.png'
+      icon: 'https://raw.githubusercontent.com/Orz-3/mini/master/Color/China.png'
     }
 
     if (localResidentialNames.length > 0) {
