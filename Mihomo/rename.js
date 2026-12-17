@@ -12,6 +12,8 @@
  * 8. 简略地址提高区分度
  * 9. 重名严格编号（01、02...），并预留天然名称，避免编号覆盖其他节点名称
  * 10. 仅持久化成功缓存；失败不持久化，下一次执行重新查询；支持并发控制和请求限速
+ * 11. 识别 Sub-Store 解析器兜底自动名（URI 丢失 #fragment 时生成，如 "Hysteria2 [IP]:端口"），
+ *     简化为协议名，避免完整地址与简略 IP 重复出现
  */
 
 async function operator(proxies = [], targetPlatform, context) {
@@ -233,10 +235,16 @@ async function operator(proxies = [], targetPlatform, context) {
       .trim();
   };
 
+  // Sub-Store 解析器在 URI 丢失 #fragment（如 URI 断行被截断）时生成的兜底名，
+  // 形如 "Hysteria2 [2607:e0c0:6:4::102]:25736" / "SS 1.2.3.4:8388"（协议名 服务器:端口）。
+  // 此类名称只保留协议名，避免完整地址与后面的简略地址重复。
+  const substoreFallbackNameRegex = /^[A-Za-z][A-Za-z0-9]*\s+\[?[^\s\]]+\]?:\d+$/;
+
   // 严格规则：
   // 1) 若含 #，取 # 后内容；若不含 #，取原名；
   // 2) 严格截取第一个连字符（-）之前的部分（如 "自建绿云nat-V6-UUID" -> "自建绿云nat"）；
-  // 3) 清理首尾国旗与多余分隔符。
+  // 3) 清理首尾国旗与多余分隔符；
+  // 4) Sub-Store 兜底自动名直接返回协议名。
   const extractNodeName = (proxy) => {
     const rawName = decodeURIComponentSafe(proxy && proxy.name).trim();
     if (!rawName) return "Node";
@@ -245,6 +253,10 @@ async function operator(proxies = [], targetPlatform, context) {
     let candidate = hashIndex !== -1
       ? rawName.slice(hashIndex + 1).trim()
       : rawName;
+
+    if (substoreFallbackNameRegex.test(candidate)) {
+      return candidate.split(/\s+/)[0] || "Node";
+    }
 
     const dashIndex = candidate.indexOf("-");
     if (dashIndex >= 0) {
