@@ -230,6 +230,19 @@ const FALLBACK_REGION_DATA = [
   { name: 'Kyrgyzstan', alpha2Code: 'KG', alpha3Code: 'KGZ', nativeName: 'Кыргызстан', translations: { zho: { common: '吉尔吉斯斯坦' } }, flag: '🇰🇬' },
   { name: 'Nigeria', alpha2Code: 'NG', alpha3Code: 'NGA', nativeName: 'Nigeria', translations: { zho: { common: '尼日利亚' } }, flag: '🇳🇬' }
 ]
+
+// 国家/地区节点别名
+const REGION_ALIAS_OVERRIDES = {
+  HK: ['香港', '港区', '中国香港', 'Hong Kong', 'HongKong', 'HKG'],
+  MO: ['澳门', '澳門', '中国澳门', 'Macao', 'Macau', 'MFM'],
+  TW: ['台湾', '台灣', '中国台湾', '中國台灣', 'Taiwan'],
+  US: ['美国', '美國', '美西', '美东', 'USA', 'United States of America'],
+  GB: ['英国', '英國', 'UK', 'Britain', 'Great Britain', 'England'],
+  KR: ['韩国', '韓國', '南韩', '南韓', 'South Korea'],
+  KP: ['朝鲜', '北朝鲜', '北朝鮮', 'North Korea'],
+  JP: ['日本', '东京', '東京', '大阪', 'Japan', 'Tokyo', 'Osaka'],
+  SG: ['新加坡', '狮城', '獅城', 'Singapore'],
+  DE: ['德国', '德國', 'Germany'],
   MY: ['马来西亚', '馬來西亞', 'Malaysia'],
   TR: ['土耳其', 'Türkiye', 'Turkey'],
   CA: ['加拿大', 'Canada'],
