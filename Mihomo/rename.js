@@ -1,6 +1,5 @@
-
 /**
- * Ultimate Sub-Store Rename Script
+ * Ultimate Sub-Store Rename Script (Strict Node Name Edition)
  *
  * 功能：
  * 1. 输出格式：国旗节点名称丨简略 IP（无 IP 时仅输出国旗和节点名称）
@@ -9,9 +8,9 @@
  * 4. 过滤非公网/特殊用途地址，避免无效 GeoIP 请求
  * 5. 域名节点可使用 Sub-Store 已解析的 _IP / _IPv4 / _IPv6 / _resolved_ips
  * 6. 地区识别优先级：GeoIP > 原始节点名称 > server > SNI > Host
- * 7. 含 # 的名称严格只保留 # 后第一个连字符之前的部分
+ * 7. 严格提取节点名称：# 后或原名中第一个连字符（-）之前的内容（例：#自建绿云nat-V6-UUID -> 自建绿云nat）
  * 8. 简略地址提高区分度
- * 9. 重名严格编号，并预留天然名称，避免编号覆盖其他节点名称
+ * 9. 重名严格编号（01、02...），并预留天然名称，避免编号覆盖其他节点名称
  * 10. 仅持久化成功缓存；失败不持久化，下一次执行重新查询；支持并发控制和请求限速
  */
 
@@ -225,7 +224,7 @@ async function operator(proxies = [], targetPlatform, context) {
 
 
   // ============================================================
-  // 3. 节点名称提取
+  // 3. 节点名称严格提取
   // ============================================================
 
   const stripLeadingCountryFlags = (value) => {
@@ -234,27 +233,22 @@ async function operator(proxies = [], targetPlatform, context) {
       .trim();
   };
 
+  // 严格规则：
+  // 1) 若含 #，取 # 后内容；若不含 #，取原名；
+  // 2) 严格截取第一个连字符（-）之前的部分（如 "自建绿云nat-V6-UUID" -> "自建绿云nat"）；
+  // 3) 清理首尾国旗与多余分隔符。
   const extractNodeName = (proxy) => {
     const rawName = decodeURIComponentSafe(proxy && proxy.name).trim();
     if (!rawName) return "Node";
 
-    let candidate = rawName;
     const hashIndex = rawName.indexOf("#");
+    let candidate = hashIndex !== -1
+      ? rawName.slice(hashIndex + 1).trim()
+      : rawName;
 
-    if (hashIndex !== -1) {
-      // 严格规则：只保留 # 后第一个连字符之前的内容。
-      // #自建绿云nat-V6-UUID -> 自建绿云nat
-      candidate = rawName.slice(hashIndex + 1).trim();
-
-      const dashIndex = candidate.indexOf("-");
-      if (dashIndex >= 0) {
-        candidate = candidate.slice(0, dashIndex).trim();
-      }
-    } else {
-      candidate = candidate
-        .replace(/^(?:hysteria2|hy2|vless|vmess|trojan|ss|ssr|tuic|anytls|wireguard|wg)\s*:\/\/\s*/i, "")
-        .replace(/^(?:hysteria2|hy2|vless|vmess|trojan|ss|ssr|tuic|anytls|wireguard|wg)\s+/i, "")
-        .trim();
+    const dashIndex = candidate.indexOf("-");
+    if (dashIndex >= 0) {
+      candidate = candidate.slice(0, dashIndex).trim();
     }
 
     candidate = stripLeadingCountryFlags(candidate)
@@ -499,7 +493,6 @@ async function operator(proxies = [], targetPlatform, context) {
     const rawServer = safeString(proxy && proxy.server);
     const directIP = normalizeIP(rawServer);
 
-    // server 本身是 IP：显示简略 IP。
     if (directIP) {
       return {
         lookupIP: isGeoIPEligibleIP(directIP) ? directIP : "",
@@ -508,7 +501,6 @@ async function operator(proxies = [], targetPlatform, context) {
       };
     }
 
-    // 域名解析 IP 仅用于 GeoIP 查询，绝不显示在节点名称中。
     if (QUERY_RESOLVED_DOMAIN_IP && proxy && proxy._resolved !== false) {
       const resolvedCandidates = [];
       flattenIPValues(proxy._IP, resolvedCandidates);
@@ -659,7 +651,6 @@ async function operator(proxies = [], targetPlatform, context) {
 
       if (!data || typeof data !== "object") return null;
 
-      // 不再使用旧版本的失败缓存。
       if (data.status === "failure") return null;
 
       const rawGeoData =
@@ -780,7 +771,6 @@ async function operator(proxies = [], targetPlatform, context) {
   const queryIPSB = async (ip) => {
     await waitForIPSBSlot();
 
-    // IPv6 先尝试编码路径；失败后再尝试原始冒号路径。
     const encodedURL = `https://api.ip.sb/geoip/${encodeURIComponent(ip)}`;
     const rawURL = `https://api.ip.sb/geoip/${ip}`;
 
@@ -902,8 +892,6 @@ async function operator(proxies = [], targetPlatform, context) {
       return result;
     }
 
-    // 失败只在本次执行期间保留在内存中，不写持久化缓存。
-    // 下次更新会重新尝试 IPWho.is 和 IP.SB。
     geoipCache.set(normalizedIP, null);
     return null;
   };
@@ -931,7 +919,6 @@ async function operator(proxies = [], targetPlatform, context) {
       .filter(ip => ip && isGeoIPEligibleIP(ip))
   )];
 
-  // 先加载成功缓存。
   const uncachedIPs = [];
 
   for (const ip of uniqueIPs) {
@@ -1053,7 +1040,6 @@ async function operator(proxies = [], targetPlatform, context) {
       : `${item.flag}${numberedNodeName}`;
   };
 
-  // 唯一名称不添加编号。
   for (const [duplicateKey, items] of groups.entries()) {
     if (items.length === 1) {
       const item = items[0];
@@ -1063,7 +1049,6 @@ async function operator(proxies = [], targetPlatform, context) {
     }
   }
 
-  // 重名节点按稳定字段排序，再分配 01、02、03……
   for (const [duplicateKey, items] of groups.entries()) {
     if (items.length <= 1) continue;
 
@@ -1092,7 +1077,6 @@ async function operator(proxies = [], targetPlatform, context) {
     }
   }
 
-  // 最后一层兜底，防止极少数意外名称冲突。
   const outputNames = new Set();
 
   return namedProxies.map(item => {
@@ -1122,5 +1106,5 @@ async function operator(proxies = [], targetPlatform, context) {
 }
 
 console.log(
-  "Ultimate Sub-Store Rename Script（严格 # 名称截取 + IPv4/IPv6 GeoIP + 域名不显示 IP + 失败重试版）加载完成"
+  "Ultimate Sub-Store Rename Script（严格节点名截取版）加载完成"
 );
