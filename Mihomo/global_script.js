@@ -900,7 +900,7 @@ const serviceConfigs = [
       {
         key: 'category-ai-chat-not-cn_mrs',
         url: `${githubProxy}https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-chat-!cn.mrs`,
-        path: './ruleset/metacubex/category-ai-chat-not-cn.mrs`,
+        path: './ruleset/metacubex/category-ai-chat-not-cn.mrs',
         format: 'mrs',
         behavior: 'domain'
       }
