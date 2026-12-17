@@ -1,31 +1,39 @@
+
 /**
  * Ultimate Sub-Store Rename Script
- * IPWho.is 主查询 + IP.SB 备用的全国家/地区 IPv4 / IPv6 GeoIP 版本
+ *
+ * IPWho.is 主查询 + IP.SB 备用
+ * 全国家/地区 IPv4 / IPv6 GeoIP 增强修复版
  *
  * 功能：
- * 1. 优先通过 IPWho.is 查询节点服务器 IPv4 / IPv6 的国家/地区及国旗
- * 2. IPWho.is 失败或返回无效结果时，自动切换 IP.SB
- * 3. 不硬编码国家/地区列表；优先直接使用 API 返回的 flag.emoji
- * 4. IP.SB 未提供国旗时，根据 ISO 3166-1 alpha-2 代码动态生成国旗
- * 5. GeoIP 结果优先于节点名称、SNI、Host 中的地区关键词
- * 6. 提取节点名称中「#」后至第一个「-」之间的内容
- * 7. 兼容 Sub-Store 已剥离「#」的场景
- * 8. 保留「国旗 自建丨节点名称 丨 协议」命名格式，不展示 IP 节选
- * 9. 自动对重名节点追加序号（01、02...）
- * 10. 保留信息节点过滤、协议识别、内存缓存、持久化缓存和并发去重
- * 11. 查询失败时回退到原有名称关键词识别，不影响节点输出
+ * 1. IPWho.is 优先查询 IPv4 / IPv6 国家及国旗
+ * 2. IPWho.is 失败自动切换 IP.SB
+ * 3. 不硬编码全球国家列表，动态生成 ISO 国家旗帜
+ * 4. GeoIP 优先于节点名称、SNI、Host 地区识别
+ * 5. 支持原始 URI #fragment 节点名称提取
+ * 6. 兼容 Sub-Store 已剥离 # 的情况
+ * 7. 修复 IPv6 [地址]:端口 提取问题
+ * 8. 支持压缩 IPv6、完整 IPv6、IPv4-mapped IPv6
+ * 9. 支持 IPv4:端口、IPv6 方括号和 zone ID
+ * 10. 支持 -us、-jp、-hk 等 ISO 国家代码后缀
+ * 11. 保留信息节点过滤
+ * 12. 保留协议识别
+ * 13. 保留内存缓存和持久化缓存
+ * 14. 保留并发去重及分批查询
+ * 15. 重名节点自动追加 01、02……
  *
- * 注意：
- * - 本脚本用于 Sub-Store「节点操作」中的函数式脚本。
- * - 需要 Sub-Store 后端支持 $substore.http.get。
- * - 域名类型 server 不请求 GeoIP API，仅查询 IP 地址。
- * - 支持压缩 IPv6、完整 IPv6、IPv4-mapped IPv6、方括号和 zone ID。
- * - IPWho.is 免费接口官方标注 1,000 次/天；IP.SB 免费接口有速率限制。
+ * 输出格式：
+ * 🇺🇸 自建丨Solare01 丨 HYSTERIA2
+ *
+ * 适用：
+ * Sub-Store 节点操作 / 函数式脚本
  */
 
 async function operator(proxies = [], targetPlatform, context) {
 
-  // ==================== 1. 基础工具函数 ====================
+  // ==================================================
+  // 1. 基础工具函数
+  // ==================================================
 
   const get = (obj, keys) => {
     for (const key of keys) {
@@ -41,46 +49,245 @@ async function operator(proxies = [], targetPlatform, context) {
     return "";
   };
 
-  const lower = (value) => String(value || "").toLowerCase();
+  const lower = value => String(value || "").toLowerCase();
 
-  const decodeURIComponentSafe = (str) => {
+  const decodeURIComponentSafe = str => {
     try {
-      return decodeURIComponent(str);
+      return decodeURIComponent(String(str || ""));
     } catch (e) {
-      return str;
+      return String(str || "");
     }
   };
 
-  // 提取 # 后至第一个 - 之间的节点名称。
-  // 若 Sub-Store 已剥离 #，则直接从当前名称中提取。
-  const extractNodeName = (name) => {
-    const decoded = decodeURIComponentSafe(name || "").trim();
-    if (!decoded) return "Node";
-
-    const hashIndex = decoded.indexOf("#");
-    const afterHash = (
-      hashIndex !== -1 ? decoded.slice(hashIndex + 1) : decoded
-    ).trim();
-
-    if (!afterHash) return "Node";
-
-    const dashIndex = afterHash.indexOf("-");
-    if (dashIndex > 0) {
-      return afterHash.slice(0, dashIndex).trim() || afterHash;
-    }
-
-    return afterHash;
+  const cleanText = value => {
+    return decodeURIComponentSafe(value)
+      .replace(/[\r\n\t]+/g, " ")
+      .trim();
   };
 
 
-  // ==================== 2. 信息节点过滤 ====================
+  // ==================================================
+  // 2. 原始 URI 恢复及节点名称提取
+  // ==================================================
 
-  const nameClearRegex = /(套餐|到期|剩余|流量|订阅|官网|客服|测试|群|过期|工单)/i;
+  /**
+   * 从代理对象中递归收集可能存在的原始 URI。
+   *
+   * 某些 Sub-Store 解析场景中：
+   * p.name 可能已经被替换为默认名称，
+   * 原始 URI 可能保留在其他属性中。
+   */
+
+  const collectStrings = (obj, maxDepth = 4) => {
+    const results = [];
+    const visited = new WeakSet();
+
+    const walk = (value, depth) => {
+      if (results.length >= 150) return;
+
+      if (typeof value === "string") {
+        results.push(value);
+        return;
+      }
+
+      if (!value || typeof value !== "object") return;
+      if (depth > maxDepth) return;
+      if (visited.has(value)) return;
+
+      visited.add(value);
+
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          walk(item, depth + 1);
+        }
+        return;
+      }
+
+      for (const key of Object.keys(value)) {
+        walk(value[key], depth + 1);
+      }
+    };
+
+    walk(obj, 0);
+    return results;
+  };
 
 
-  // ==================== 3. 国旗与国家代码处理 ====================
+  /**
+   * 从原始 URI 提取 # 后面的 fragment。
+   *
+   * 示例：
+   * hysteria2://uuid@[IPv6]:25736?...#Solare01-us
+   *
+   * 返回：
+   * Solare01-us
+   */
 
-  // 仅保留常见地区关键词回退时使用的映射，不维护全球国家清单。
+  const extractURIFragment = value => {
+    const str = String(value || "").trim();
+
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(str)) {
+      return "";
+    }
+
+    const hashIndex = str.indexOf("#");
+
+    if (hashIndex < 0) return "";
+
+    let fragment = str.slice(hashIndex + 1);
+
+    fragment = fragment
+      .split(/[\r\n]/)[0]
+      .trim();
+
+    return cleanText(fragment);
+  };
+
+
+  /**
+   * 判断是否属于 Sub-Store 自动生成的默认名称。
+   */
+
+  const isGeneratedName = value => {
+    const name = cleanText(value);
+
+    if (!name) return true;
+
+    return (
+      /^(hysteria2|hysteria|vmess|vless|trojan|ss|ssr|socks5|http|wireguard)\s*\[/i.test(name) ||
+      /^(hysteria2|hysteria|vmess|vless|trojan)\s+\S+:\d+$/i.test(name)
+    );
+  };
+
+
+  /**
+   * 从候选名称中提取实际节点名称。
+   *
+   * 兼容：
+   * Solare01-us
+   * #Solare01-us
+   * Solare01
+   * %23Solare01-us
+   */
+
+  const cleanNodeLabel = value => {
+    let name = cleanText(value);
+
+    if (!name) return "";
+
+    name = name.replace(/^#+/, "").trim();
+
+    if (!name) return "";
+
+    // 去除常见默认协议前缀。
+    name = name.replace(
+      /^(?:Hysteria2|Hysteria|VMess|VLESS|Trojan|Shadowsocks|SS|SSR)\s+/i,
+      ""
+    );
+
+    // 去除 IPv6 / IPv4 地址及端口。
+    name = name.replace(
+      /\s*\[[0-9a-f:%.]+\](?::\d+)?/ig,
+      ""
+    );
+
+    name = name.replace(
+      /\s+\d{1,3}(?:\.\d{1,3}){3}:\d+/g,
+      ""
+    );
+
+    name = name.replace(/\s+/g, " ").trim();
+
+    return name;
+  };
+
+
+  /**
+   * 提取节点名称。
+   *
+   * 优先级：
+   * 1. 原始 URI fragment
+   * 2. remarks / remark / ps / tag
+   * 3. p.name
+   * 4. 其他可用名称字段
+   */
+
+  const extractNodeName = proxy => {
+
+    // 第一优先级：扫描原始 URI。
+    const allStrings = collectStrings(proxy);
+
+    for (const value of allStrings) {
+      if (
+        /^[a-z][a-z0-9+.-]*:\/\//i.test(
+          String(value || "").trim()
+        )
+      ) {
+        const fragment = extractURIFragment(value);
+
+        if (fragment) {
+          return cleanNodeLabel(fragment) || "Node";
+        }
+      }
+    }
+
+    // 第二优先级：可能保存原始名称的字段。
+    const preferredFields = [
+      "remarks",
+      "remark",
+      "ps",
+      "tag",
+      "displayName",
+      "nodeName",
+      "alias",
+      "name"
+    ];
+
+    for (const key of preferredFields) {
+      const value = proxy && proxy[key];
+
+      if (typeof value !== "string") continue;
+
+      const candidate = cleanText(value);
+
+      if (!candidate || isGeneratedName(candidate)) {
+        continue;
+      }
+
+      const fragment = extractURIFragment(candidate);
+
+      if (fragment) {
+        return cleanNodeLabel(fragment) || "Node";
+      }
+
+      return cleanNodeLabel(candidate) || "Node";
+    }
+
+    // 第三优先级：从其他字符串中恢复 fragment。
+    for (const value of allStrings) {
+      const fragment = extractURIFragment(value);
+
+      if (fragment) {
+        return cleanNodeLabel(fragment) || "Node";
+      }
+    }
+
+    return "Node";
+  };
+
+
+  // ==================================================
+  // 3. 信息节点过滤
+  // ==================================================
+
+  const nameClearRegex =
+    /(套餐|到期|剩余|流量|订阅|官网|客服|测试|群|过期|工单)/i;
+
+
+  // ==================================================
+  // 4. 国家代码与国旗处理
+  // ==================================================
+
   const FLAG_MAP = new Map([
     ["香港", "🇭🇰"],
     ["日本", "🇯🇵"],
@@ -89,55 +296,204 @@ async function operator(proxies = [], targetPlatform, context) {
     ["新加坡", "🇸🇬"],
     ["美国", "🇺🇸"],
     ["英国", "🇬🇧"],
+    ["加拿大", "🇨🇦"],
+    ["德国", "🇩🇪"],
+    ["法国", "🇫🇷"],
+    ["荷兰", "🇳🇱"],
+    ["澳大利亚", "🇦🇺"],
+    ["新西兰", "🇳🇿"],
+    ["俄罗斯", "🇷🇺"],
+    ["印度", "🇮🇳"],
+    ["泰国", "🇹🇭"],
+    ["越南", "🇻🇳"],
+    ["马来西亚", "🇲🇾"],
+    ["印度尼西亚", "🇮🇩"],
+    ["菲律宾", "🇵🇭"],
+    ["土耳其", "🇹🇷"],
+    ["瑞士", "🇨🇭"],
+    ["意大利", "🇮🇹"],
+    ["西班牙", "🇪🇸"],
+    ["瑞典", "🇸🇪"],
+    ["芬兰", "🇫🇮"],
+    ["挪威", "🇳🇴"],
+    ["丹麦", "🇩🇰"],
+    ["波兰", "🇵🇱"],
+    ["巴西", "🇧🇷"],
+    ["阿根廷", "🇦🇷"],
+    ["墨西哥", "🇲🇽"],
+    ["阿联酋", "🇦🇪"],
+    ["以色列", "🇮🇱"],
+    ["南非", "🇿🇦"],
     ["其他", "🌍"]
   ]);
 
-  const EMOJI_TO_REGION = new Map([
-    ["🇭🇰", "香港"],
-    ["🇯🇵", "日本"],
-    ["🇰🇷", "韩国"],
-    ["🇹🇼", "台湾"],
-    ["🇸🇬", "新加坡"],
-    ["🇺🇸", "美国"],
-    ["🇬🇧", "英国"]
-  ]);
+  const EMOJI_TO_REGION = new Map();
 
-  // 对 IP.SB 的国家代码结果动态生成区域旗帜。
-  // 正式 ISO 两字母代码不需要逐个硬编码。
-  const countryCodeToFlag = (countryCode) => {
-    const code = String(countryCode || "").trim().toUpperCase();
+  for (const [region, flag] of FLAG_MAP) {
+    EMOJI_TO_REGION.set(flag, region);
+  }
+
+
+  /**
+   * ISO 3166-1 alpha-2 动态生成国旗。
+   */
+
+  const countryCodeToFlag = countryCode => {
+    const code = String(countryCode || "")
+      .trim()
+      .toUpperCase();
+
     if (!/^[A-Z]{2}$/.test(code)) return "";
 
-    // 少量常见非标准/特殊代码兼容。
     const specialFlags = {
       UK: "🇬🇧",
       XK: "🇽🇰"
     };
 
-    if (specialFlags[code]) return specialFlags[code];
+    if (specialFlags[code]) {
+      return specialFlags[code];
+    }
 
     const base = 0x1F1E6;
-    const first = base + code.charCodeAt(0) - 65;
-    const second = base + code.charCodeAt(1) - 65;
 
-    return String.fromCodePoint(first, second);
+    return String.fromCodePoint(
+      base + code.charCodeAt(0) - 65,
+      base + code.charCodeAt(1) - 65
+    );
   };
 
 
-  // ==================== 4. 原有地区关键词识别 ====================
+  /**
+   * 国家代码后缀直接识别。
+   *
+   * Solare01-us -> US -> 🇺🇸
+   * Tokyo-jp -> JP -> 🇯🇵
+   */
+
+  const detectCountryCodeSuffix = text => {
+    const value = cleanText(text);
+
+    const match = value.match(
+      /(?:^|[-_ ])([a-z]{2})$/i
+    );
+
+    if (!match) return "";
+
+    const code = match[1].toUpperCase();
+
+    // ISO 两位代码格式验证。
+    if (!/^[A-Z]{2}$/.test(code)) return "";
+
+    return code;
+  };
+
+
+  // ==================================================
+  // 5. 地区关键词识别
+  // ==================================================
 
   const REGION_PATTERNS = [
-    { region: "香港", patterns: [/hong.?kong|\bhk\b|香港/i] },
-    { region: "日本", patterns: [/japan|tokyo|osaka|\bjp\b|日本/i] },
-    { region: "韩国", patterns: [/korea|seoul|\bkr\b|韩国/i] },
-    { region: "台湾", patterns: [/taiwan|\btw\b|台湾/i] },
-    { region: "新加坡", patterns: [/singapore|\bsg\b|新加坡/i] },
-    { region: "美国", patterns: [/united.?states|america|\bus\b|洛杉矶/i] },
-    { region: "英国", patterns: [/united.?kingdom|\buk\b|英国/i] }
+    {
+      region: "香港",
+      patterns: [/hong.?kong|\bhk\b|香港/i]
+    },
+    {
+      region: "日本",
+      patterns: [/japan|tokyo|osaka|\bjp\b|日本/i]
+    },
+    {
+      region: "韩国",
+      patterns: [/korea|seoul|\bkr\b|韩国/i]
+    },
+    {
+      region: "台湾",
+      patterns: [/taiwan|\btw\b|台湾/i]
+    },
+    {
+      region: "新加坡",
+      patterns: [/singapore|\bsg\b|新加坡/i]
+    },
+    {
+      region: "美国",
+      patterns: [
+        /united.?states|america|\bus\b|洛杉矶/i
+      ]
+    },
+    {
+      region: "英国",
+      patterns: [/united.?kingdom|\buk\b|英国/i]
+    },
+    {
+      region: "加拿大",
+      patterns: [/canada|\bca\b|加拿大/i]
+    },
+    {
+      region: "德国",
+      patterns: [/germany|\bde\b|德国/i]
+    },
+    {
+      region: "法国",
+      patterns: [/france|\bfr\b|法国/i]
+    },
+    {
+      region: "荷兰",
+      patterns: [/netherlands|\bnl\b|荷兰/i]
+    },
+    {
+      region: "澳大利亚",
+      patterns: [/australia|\bau\b|澳大利亚/i]
+    },
+    {
+      region: "新西兰",
+      patterns: [/new.?zealand|\bnz\b|新西兰/i]
+    },
+    {
+      region: "俄罗斯",
+      patterns: [/russia|\bru\b|俄罗斯/i]
+    },
+    {
+      region: "印度",
+      patterns: [/india|\bin\b|印度/i]
+    },
+    {
+      region: "泰国",
+      patterns: [/thailand|\bth\b|泰国/i]
+    },
+    {
+      region: "越南",
+      patterns: [/vietnam|\bvn\b|越南/i]
+    },
+    {
+      region: "马来西亚",
+      patterns: [/malaysia|\bmy\b|马来西亚/i]
+    },
+    {
+      region: "菲律宾",
+      patterns: [/philippines|\bph\b|菲律宾/i]
+    },
+    {
+      region: "土耳其",
+      patterns: [/turkey|\btr\b|土耳其/i]
+    },
+    {
+      region: "瑞士",
+      patterns: [/switzerland|\bch\b|瑞士/i]
+    },
+    {
+      region: "意大利",
+      patterns: [/italy|\bit\b|意大利/i]
+    },
+    {
+      region: "西班牙",
+      patterns: [/spain|\bes\b|西班牙/i]
+    }
   ];
 
-  const detectRegion = (text) => {
-    const emojiMatch = String(text || "").match(
+
+  const detectRegion = text => {
+    const value = String(text || "");
+
+    const emojiMatch = value.match(
       /[\uD83C][\uDDE6-\uDDFF][\uD83C][\uDDE6-\uDDFF]/g
     );
 
@@ -149,9 +505,11 @@ async function operator(proxies = [], targetPlatform, context) {
       }
     }
 
-    for (const { region, patterns } of REGION_PATTERNS) {
-      if (patterns.some(pattern => pattern.test(text))) {
-        return region;
+    for (const item of REGION_PATTERNS) {
+      if (
+        item.patterns.some(pattern => pattern.test(value))
+      ) {
+        return item.region;
       }
     }
 
@@ -159,10 +517,11 @@ async function operator(proxies = [], targetPlatform, context) {
   };
 
 
-  // ==================== 5. IPv4 / IPv6 地址处理 ====================
+  // ==================================================
+  // 6. IPv4 / IPv6 地址处理
+  // ==================================================
 
-  // 去除 IPv6 方括号和 zone ID，例如 [fe80::1%eth0]。
-  const stripIPDecorations = (value) => {
+  const stripIPDecorations = value => {
     let ip = String(value || "").trim();
 
     if (ip.startsWith("[") && ip.endsWith("]")) {
@@ -170,6 +529,7 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     const zoneIndex = ip.indexOf("%");
+
     if (zoneIndex !== -1) {
       ip = ip.slice(0, zoneIndex);
     }
@@ -177,8 +537,8 @@ async function operator(proxies = [], targetPlatform, context) {
     return ip;
   };
 
-  // 严格验证 IPv4。
-  const isValidIPv4 = (ip) => {
+
+  const isValidIPv4 = ip => {
     if (
       typeof ip !== "string" ||
       !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)
@@ -192,29 +552,43 @@ async function operator(proxies = [], targetPlatform, context) {
     });
   };
 
-  // 将 IPv6 转换为 8 组 4 位十六进制数；非法地址返回 null。
-  // 支持压缩写法、完整写法和末尾嵌入 IPv4 的写法。
-  const parseIPv6 = (value) => {
+
+  /**
+   * IPv6 解析为 8 组十六进制。
+   */
+
+  const parseIPv6 = value => {
     if (typeof value !== "string") return null;
 
     let ip = stripIPDecorations(value).toLowerCase();
-    if (!ip || ip.indexOf(":") === -1) return null;
 
-    // IPv4-embedded IPv6 转成两个 hextet。
+    if (!ip || !ip.includes(":")) return null;
+
+    // IPv4 embedded IPv6。
     if (ip.includes(".")) {
       const lastColon = ip.lastIndexOf(":");
+
       if (lastColon < 0) return null;
 
       const ipv4 = ip.slice(lastColon + 1);
+
       if (!isValidIPv4(ipv4)) return null;
 
       const octets = ipv4.split(".").map(Number);
-      const high = ((octets[0] << 8) | octets[1]).toString(16);
-      const low = ((octets[2] << 8) | octets[3]).toString(16);
+
+      const high = (
+        (octets[0] << 8) | octets[1]
+      ).toString(16);
+
+      const low = (
+        (octets[2] << 8) | octets[3]
+      ).toString(16);
+
       ip = ip.slice(0, lastColon + 1) + high + ":" + low;
     }
 
     const compressionIndex = ip.indexOf("::");
+
     if (
       compressionIndex !== -1 &&
       compressionIndex !== ip.lastIndexOf("::")
@@ -227,6 +601,7 @@ async function operator(proxies = [], targetPlatform, context) {
     if (compressionIndex !== -1) {
       const leftText = ip.slice(0, compressionIndex);
       const rightText = ip.slice(compressionIndex + 2);
+
       const left = leftText ? leftText.split(":") : [];
       const right = rightText ? rightText.split(":") : [];
 
@@ -239,6 +614,7 @@ async function operator(proxies = [], targetPlatform, context) {
       }
 
       const missing = 8 - left.length - right.length;
+
       if (missing < 1) return null;
 
       groups = [
@@ -246,66 +622,170 @@ async function operator(proxies = [], targetPlatform, context) {
         ...Array(missing).fill("0"),
         ...right
       ];
+
     } else {
       groups = ip.split(":");
 
       if (
         groups.length !== 8 ||
-        groups.some(part => !/^[0-9a-f]{1,4}$/.test(part))
+        groups.some(
+          part => !/^[0-9a-f]{1,4}$/.test(part)
+        )
       ) {
         return null;
       }
     }
 
     if (groups.length !== 8) return null;
+
     return groups.map(part => part.padStart(4, "0"));
   };
 
-  // 统一 IP 格式，压缩/完整 IPv6 写法会被标准化为同一个地址。
-  const normalizeIP = (value) => {
+
+  /**
+   * 从 server 字段提取纯 IP。
+   *
+   * 支持：
+   * [2607:e0c0:6:4::102]:25736
+   * 2607:e0c0:6:4::102
+   * 192.168.1.1:443
+   * [fe80::1%eth0]:443
+   */
+
+  const extractServerIP = value => {
+    let input = String(value || "").trim();
+
+    if (!input) return "";
+
+    // IPv6 方括号格式。
+    const bracketMatch = input.match(
+      /^\[([^\]]+)\](?::\d+)?$/
+    );
+
+    if (bracketMatch) {
+      input = bracketMatch[1];
+    } else if (
+      !input.includes(":") ||
+      isValidIPv4(input)
+    ) {
+      // IPv4 或其他不含冒号的地址。
+      input = input;
+    } else {
+      // 兼容 IPv4:端口。
+      const ipv4PortMatch = input.match(
+        /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/
+      );
+
+      if (ipv4PortMatch) {
+        input = ipv4PortMatch[1];
+      }
+    }
+
+    input = stripIPDecorations(input);
+
+    return normalizeIP(input);
+  };
+
+
+  /**
+   * 统一 IP 格式。
+   */
+
+  const normalizeIP = value => {
     const ip = stripIPDecorations(value);
 
-    if (isValidIPv4(ip)) return ip;
+    if (isValidIPv4(ip)) {
+      return ip;
+    }
 
     const groups = parseIPv6(ip);
+
     if (!groups) return "";
 
-    // IPv4-mapped IPv6 转换为原生 IPv4，减少不同 API 的兼容性问题。
-    const values = groups.map(part => parseInt(part, 16));
+    const values = groups.map(
+      part => parseInt(part, 16)
+    );
+
     const isIPv4Mapped =
       values.slice(0, 5).every(value => value === 0) &&
       values[5] === 0xffff;
 
     if (isIPv4Mapped) {
-      const a = values[6] >> 8;
-      const b = values[6] & 0xff;
-      const c = values[7] >> 8;
-      const d = values[7] & 0xff;
-      return `${a}.${b}.${c}.${d}`;
+      return [
+        values[6] >> 8,
+        values[6] & 0xff,
+        values[7] >> 8,
+        values[7] & 0xff
+      ].join(".");
     }
 
     return groups.join(":");
   };
 
-  // 本地、链路本地、组播及文档示例 IPv6 不进行 GeoIP 查询。
-  const isGeoIPEligibleIP = (ip) => {
-    if (isValidIPv4(ip)) return true;
+
+  /**
+   * 排除不能进行公网 GeoIP 查询的特殊地址。
+   */
+
+  const isGeoIPEligibleIP = ip => {
+
+    if (isValidIPv4(ip)) {
+      const parts = ip.split(".").map(Number);
+
+      const a = parts[0];
+      const b = parts[1];
+
+      if (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        a >= 224 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 192 && b === 0) ||
+        (a === 198 && (b === 18 || b === 19))
+      ) {
+        return false;
+      }
+
+      return true;
+    }
 
     const groups = parseIPv6(ip);
+
     if (!groups) return false;
 
-    const values = groups.map(part => parseInt(part, 16));
-    const allZero = values.every(value => value === 0);
+    const values = groups.map(
+      part => parseInt(part, 16)
+    );
+
+    const allZero = values.every(v => v === 0);
+
     const loopback =
-      values.slice(0, 7).every(value => value === 0) &&
+      values.slice(0, 7).every(v => v === 0) &&
       values[7] === 1;
-    const uniqueLocal = (values[0] & 0xfe00) === 0xfc00; // fc00::/7
-    const linkLocal = (values[0] & 0xffc0) === 0xfe80; // fe80::/10
-    const multicast = (values[0] & 0xff00) === 0xff00; // ff00::/8
+
+    const uniqueLocal =
+      (values[0] & 0xfe00) === 0xfc00;
+
+    const linkLocal =
+      (values[0] & 0xffc0) === 0xfe80;
+
+    const multicast =
+      (values[0] & 0xff00) === 0xff00;
+
     const documentation =
-      values[0] === 0x2001 && values[1] === 0x0db8; // 2001:db8::/32
+      values[0] === 0x2001 &&
+      values[1] === 0x0db8;
+
     const deprecatedSiteLocal =
-      (values[0] & 0xffc0) === 0xfec0; // fec0::/10
+      (values[0] & 0xffc0) === 0xfec0;
+
+    const ipv4Mapped =
+      values.slice(0, 5).every(v => v === 0) &&
+      values[5] === 0xffff;
 
     return !(
       allZero ||
@@ -314,19 +794,28 @@ async function operator(proxies = [], targetPlatform, context) {
       linkLocal ||
       multicast ||
       documentation ||
-      deprecatedSiteLocal
+      deprecatedSiteLocal ||
+      ipv4Mapped
     );
   };
 
 
-  // ==================== 6. GeoIP API 配置与缓存 ====================
+  // ==================================================
+  // 7. GeoIP API 配置与缓存
+  // ==================================================
 
-  const GEOIP_CACHE_PREFIX = "rename-ip-geoip-v3:";
-  const GEOIP_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+  const GEOIP_CACHE_PREFIX = "rename-ip-geoip-v4:";
+
+  const GEOIP_CACHE_TTL =
+    7 * 24 * 60 * 60 * 1000;
+
   const GEOIP_TIMEOUT = 5000;
+
   const GEOIP_CONCURRENCY = 4;
 
   const geoipCache = new Map();
+
+  const pendingGeoRequests = new Map();
 
   const http =
     typeof $substore !== "undefined" &&
@@ -335,20 +824,33 @@ async function operator(proxies = [], targetPlatform, context) {
       ? $substore.http
       : null;
 
-  // 兼容 Sub-Store 返回字符串、对象或带 data 包装的数据。
+
+  /**
+   * 统一处理 HTTP 响应。
+   */
+
   const parseHTTPResponse = (response, providerName) => {
-    const statusCode = Number(response && response.statusCode);
+
+    const statusCode = Number(
+      response && (
+        response.statusCode ||
+        response.status
+      )
+    );
 
     if (
       statusCode &&
       (statusCode < 200 || statusCode >= 300)
     ) {
-      throw new Error(`${providerName} HTTP ${statusCode}`);
+      throw new Error(
+        `${providerName} HTTP ${statusCode}`
+      );
     }
 
-    let body = response && response.body !== undefined
-      ? response.body
-      : response;
+    let body =
+      response && response.body !== undefined
+        ? response.body
+        : response;
 
     if (typeof body === "string") {
       body = JSON.parse(body);
@@ -365,36 +867,59 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     if (!body || typeof body !== "object") {
-      throw new Error(`${providerName} 返回内容为空或格式错误`);
+      throw new Error(
+        `${providerName} 返回内容为空或格式错误`
+      );
     }
 
     return body;
   };
 
+
   const requestJSON = async (url, providerName) => {
+
     if (!http || typeof http.get !== "function") {
-      throw new Error("$substore.http.get 不可用");
+      throw new Error(
+        "$substore.http.get 不可用"
+      );
     }
 
     const response = await http.get({
       url,
       timeout: GEOIP_TIMEOUT,
       headers: {
-        "Accept": "application/json",
-        "User-Agent": "Sub-Store-IP-GeoIP-Rename/3.0"
+        Accept: "application/json",
+        "User-Agent": "Sub-Store-IP-GeoIP-Rename/4.0"
       }
     });
 
     return parseHTTPResponse(response, providerName);
   };
 
-  // 从 API 返回结果中整理统一的数据结构。
-  const normalizeGeoData = (countryCode, country, flag) => {
-    const code = String(countryCode || "").trim().toUpperCase();
-    if (!/^[A-Z]{2}$/.test(code)) return null;
+
+  /**
+   * 统一 GeoIP 数据。
+   */
+
+  const normalizeGeoData = (
+    countryCode,
+    country,
+    flag
+  ) => {
+
+    const code = String(countryCode || "")
+      .trim()
+      .toUpperCase();
+
+    if (!/^[A-Z]{2}$/.test(code)) {
+      return null;
+    }
 
     const resolvedFlag =
-      (typeof flag === "string" && flag.trim()) ||
+      (
+        typeof flag === "string" &&
+        flag.trim()
+      ) ||
       countryCodeToFlag(code) ||
       "🌍";
 
@@ -405,12 +930,22 @@ async function operator(proxies = [], targetPlatform, context) {
     };
   };
 
-  // 读取持久化缓存。只接受有效国家代码和可用国旗。
-  const readPersistentCache = (cacheKey) => {
+
+  /**
+   * 持久化缓存读取。
+   */
+
+  const readPersistentCache = cacheKey => {
+
     try {
-      if (typeof scriptResourceCache === "undefined") return null;
+      if (
+        typeof scriptResourceCache === "undefined"
+      ) {
+        return null;
+      }
 
       const cached = scriptResourceCache.get(cacheKey);
+
       if (!cached) return null;
 
       let data = cached;
@@ -419,27 +954,38 @@ async function operator(proxies = [], targetPlatform, context) {
         try {
           data = JSON.parse(cached);
         } catch (e) {
-          // 兼容同版本缓存中仅存国家代码的情况。
-          data = { countryCode: cached };
+          data = {
+            countryCode: cached
+          };
         }
       }
 
-      if (!data || typeof data !== "object") return null;
+      if (!data || typeof data !== "object") {
+        return null;
+      }
 
       return normalizeGeoData(
         data.countryCode || data.country_code,
         data.country || "",
         data.flag || ""
       );
+
     } catch (e) {
       return null;
     }
   };
 
-  // 写入持久化缓存；只在查询成功后调用。
+
+  /**
+   * 持久化缓存写入。
+   */
+
   const writePersistentCache = (cacheKey, data) => {
+
     try {
-      if (typeof scriptResourceCache !== "undefined") {
+      if (
+        typeof scriptResourceCache !== "undefined"
+      ) {
         scriptResourceCache.set(
           cacheKey,
           JSON.stringify(data),
@@ -447,17 +993,23 @@ async function operator(proxies = [], targetPlatform, context) {
         );
       }
     } catch (e) {
-      // 持久化缓存不可用不影响本次结果。
+      // 缓存不可用不影响正常运行。
     }
   };
 
 
-  // ==================== 7. IPWho.is 主查询 ====================
+  // ==================================================
+  // 8. IPWho.is 主查询
+  // ==================================================
 
-  const queryIPWho = async (ip) => {
-    // IPv6 冒号保留在路径中；IPWho.is 支持 IPv4 和 IPv6 路径查询。
+  const queryIPWho = async ip => {
+
     const url = `https://ipwho.is/${ip}`;
-    const data = await requestJSON(url, "IPWho.is");
+
+    const data = await requestJSON(
+      url,
+      "IPWho.is"
+    );
 
     if (data.success === false) {
       throw new Error(
@@ -466,11 +1018,15 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     const countryCode = String(
-      data.country_code || data.countryCode || ""
+      data.country_code ||
+      data.countryCode ||
+      ""
     ).trim().toUpperCase();
 
     if (!/^[A-Z]{2}$/.test(countryCode)) {
-      throw new Error("IPWho.is 未返回有效 country_code");
+      throw new Error(
+        "IPWho.is 未返回有效 country_code"
+      );
     }
 
     const apiFlag =
@@ -485,45 +1041,63 @@ async function operator(proxies = [], targetPlatform, context) {
     );
 
     if (!result) {
-      throw new Error("IPWho.is 返回的国家/地区数据无效");
+      throw new Error(
+        "IPWho.is 返回的国家/地区数据无效"
+      );
     }
 
     return result;
   };
 
 
-  // ==================== 8. IP.SB 备用查询 ====================
+  // ==================================================
+  // 9. IP.SB 备用查询
+  // ==================================================
 
-  const queryIPSB = async (ip) => {
-    // IP.SB 官方 IPv6 示例使用原始冒号路径，不编码 IPv6 冒号。
+  const queryIPSB = async ip => {
+
     const url = `https://api.ip.sb/geoip/${ip}`;
-    const data = await requestJSON(url, "IP.SB");
+
+    const data = await requestJSON(
+      url,
+      "IP.SB"
+    );
 
     const countryCode = String(
-      data.country_code || data.countryCode || data.country_code2 || ""
+      data.country_code ||
+      data.countryCode ||
+      data.country_code2 ||
+      ""
     ).trim().toUpperCase();
 
     if (!/^[A-Z]{2}$/.test(countryCode)) {
-      throw new Error("IP.SB 未返回有效 country_code");
+      throw new Error(
+        "IP.SB 未返回有效 country_code"
+      );
     }
 
     const result = normalizeGeoData(
       countryCode,
       data.country || "",
-      "" // IP.SB GeoIP 响应不保证提供 emoji，统一根据代码动态生成。
+      ""
     );
 
     if (!result) {
-      throw new Error("IP.SB 返回的国家/地区数据无效");
+      throw new Error(
+        "IP.SB 返回的国家/地区数据无效"
+      );
     }
 
     return result;
   };
 
 
-  // ==================== 9. 统一 GeoIP 查询入口 ====================
+  // ==================================================
+  // 10. 统一 GeoIP 查询入口
+  // ==================================================
 
-  const getGeoData = async (ip) => {
+  const getGeoData = async ip => {
+
     const normalizedIP = normalizeIP(ip);
 
     if (
@@ -533,99 +1107,244 @@ async function operator(proxies = [], targetPlatform, context) {
       return null;
     }
 
-    // 内存缓存，包括本次运行中查询失败的结果，避免重复请求。
+    // 内存缓存。
     if (geoipCache.has(normalizedIP)) {
       return geoipCache.get(normalizedIP);
     }
 
-    const cacheKey = GEOIP_CACHE_PREFIX + normalizedIP;
-
-    // 持久化缓存。
-    const cached = readPersistentCache(cacheKey);
-    if (cached) {
-      geoipCache.set(normalizedIP, cached);
-      return cached;
+    // 并发请求去重。
+    if (pendingGeoRequests.has(normalizedIP)) {
+      return pendingGeoRequests.get(normalizedIP);
     }
 
-    let result = null;
+    const requestPromise = (async () => {
 
-    // 第一优先级：IPWho.is。
-    try {
-      result = await queryIPWho(normalizedIP);
-      console.log(
-        `[GeoIP] IPWho.is ${normalizedIP} -> ${result.countryCode} ${result.flag}`
-      );
-    } catch (error) {
-      console.log(
-        `[GeoIP] IPWho.is 失败 ${normalizedIP}：${String(error && error.message || error)}`
-      );
-    }
+      const cacheKey =
+        GEOIP_CACHE_PREFIX + normalizedIP;
 
-    // 第二优先级：IP.SB。
-    if (!result) {
+      // 持久化缓存。
+      const cached = readPersistentCache(cacheKey);
+
+      if (cached) {
+        geoipCache.set(normalizedIP, cached);
+        return cached;
+      }
+
+      let result = null;
+
+      // 第一优先级：IPWho.is。
       try {
-        result = await queryIPSB(normalizedIP);
+
+        result = await queryIPWho(normalizedIP);
+
         console.log(
-          `[GeoIP] IP.SB 备用成功 ${normalizedIP} -> ${result.countryCode} ${result.flag}`
+          `[GeoIP] IPWho.is ${normalizedIP} -> ${result.countryCode} ${result.flag}`
         );
+
       } catch (error) {
+
         console.log(
-          `[GeoIP] IP.SB 备用失败 ${normalizedIP}：${String(error && error.message || error)}`
+          `[GeoIP] IPWho.is 失败 ${normalizedIP}：${String(error && error.message || error)}`
         );
       }
-    }
 
-    // 仅缓存成功结果，接口故障不会被持久化七天。
-    if (result) {
-      geoipCache.set(normalizedIP, result);
-      writePersistentCache(cacheKey, result);
-      return result;
-    }
+      // 第二优先级：IP.SB。
+      if (!result) {
 
-    // 失败结果只保存在本次运行的内存中，不写入持久化缓存。
-    geoipCache.set(normalizedIP, null);
-    return null;
+        try {
+
+          result = await queryIPSB(normalizedIP);
+
+          console.log(
+            `[GeoIP] IP.SB 备用成功 ${normalizedIP} -> ${result.countryCode} ${result.flag}`
+          );
+
+        } catch (error) {
+
+          console.log(
+            `[GeoIP] IP.SB 备用失败 ${normalizedIP}：${String(error && error.message || error)}`
+          );
+        }
+      }
+
+      if (result) {
+
+        geoipCache.set(normalizedIP, result);
+
+        writePersistentCache(cacheKey, result);
+
+        return result;
+      }
+
+      // 查询失败不写入持久化缓存。
+      geoipCache.set(normalizedIP, null);
+
+      return null;
+
+    })();
+
+    pendingGeoRequests.set(
+      normalizedIP,
+      requestPromise
+    );
+
+    try {
+      return await requestPromise;
+    } finally {
+      pendingGeoRequests.delete(normalizedIP);
+    }
   };
 
 
-  // ==================== 10. 协议识别 ====================
+  // ==================================================
+  // 11. 协议识别
+  // ==================================================
 
-  const detectFeature = (p) => {
-    const net = lower(get(p, ["network", "type"]));
-    const sec = lower(get(p, ["security"]));
-    const flow = lower(get(p, ["flow"]));
+  const detectFeature = p => {
+
+    const type = lower(
+      get(p, ["type", "protocol"])
+    );
+
+    const net = lower(
+      get(p, ["network", "transport"])
+    );
+
+    const sec = lower(
+      get(p, ["security"])
+    );
+
+    const flow = lower(
+      get(p, ["flow"])
+    );
+
+    // Hysteria 系列。
+    if (
+      type.includes("hysteria2") ||
+      type.includes("hysteria-2") ||
+      type === "hy2"
+    ) {
+      return "HYSTERIA2";
+    }
+
+    if (
+      type.includes("hysteria")
+    ) {
+      return "HYSTERIA";
+    }
+
+    if (type.includes("tuic")) {
+      return "TUIC";
+    }
+
+    if (type.includes("wireguard")) {
+      return "WIREGUARD";
+    }
+
+    if (type.includes("shadowsocks")) {
+      return "SS";
+    }
+
+    if (type.includes("trojan")) {
+      return "TROJAN";
+    }
+
+    if (type.includes("vmess")) {
+      return "VMESS";
+    }
+
+    if (type.includes("vless")) {
+      if (flow.includes("vision")) {
+        return net.includes("grpc")
+          ? "Vision-gRPC"
+          : "Vision";
+      }
+
+      if (net.includes("grpc")) {
+        return sec === "reality"
+          ? "Reality-gRPC"
+          : "gRPC";
+      }
+
+      if (net.includes("ws")) {
+        return sec === "reality"
+          ? "Reality-WS"
+          : "WS";
+      }
+
+      if (sec === "reality") {
+        return "Reality";
+      }
+
+      return "VLESS";
+    }
 
     if (flow.includes("vision")) {
-      return net.includes("grpc") ? "Vision-gRPC" : "Vision";
+      return net.includes("grpc")
+        ? "Vision-gRPC"
+        : "Vision";
     }
 
     if (net.includes("grpc")) {
-      return sec === "reality" ? "Reality-gRPC" : "gRPC";
+      return sec === "reality"
+        ? "Reality-gRPC"
+        : "gRPC";
     }
 
     if (net.includes("ws")) {
-      return sec === "reality" ? "Reality-WS" : "WS";
+      return sec === "reality"
+        ? "Reality-WS"
+        : "WS";
     }
 
-    if (sec === "reality") return "Reality";
+    if (sec === "reality") {
+      return "Reality";
+    }
 
-    return net ? net.toUpperCase() : "Node";
+    return type
+      ? type.toUpperCase()
+      : net
+        ? net.toUpperCase()
+        : "Node";
   };
 
 
-  // ==================== 11. 主处理逻辑 ====================
+  // ==================================================
+  // 12. 主处理逻辑
+  // ==================================================
+
+  if (!Array.isArray(proxies)) {
+    return [];
+  }
 
   // 过滤信息节点。
   const filteredProxies = proxies.filter(p => {
-    return p && !nameClearRegex.test(String(p.name || ""));
+
+    if (!p || typeof p !== "object") {
+      return false;
+    }
+
+    return !nameClearRegex.test(
+      String(p.name || "")
+    );
   });
 
-  // 收集唯一 IPv4 / IPv6，并在标准化后去重。
+
+  /**
+   * 收集唯一公网 IP。
+   *
+   * 重要修复：
+   * 不再直接使用 p.server。
+   * 统一通过 extractServerIP 提取纯 IP。
+   */
+
   const uniqueIPs = [
     ...new Set(
       filteredProxies
-        .map(p => normalizeIP(p.server || ""))
-        .filter(ip => ip && isGeoIPEligibleIP(ip))
+        .map(p => extractServerIP(p.server || ""))
+        .filter(
+          ip => ip && isGeoIPEligibleIP(ip)
+        )
     )
   ];
 
@@ -633,58 +1352,113 @@ async function operator(proxies = [], targetPlatform, context) {
     `[GeoIP] 待查询唯一 IPv4 / IPv6 数量：${uniqueIPs.length}`
   );
 
-  // 分批并发查询。并发设为 4，降低备用 API 被瞬时突发请求触发限流的概率。
-  for (let i = 0; i < uniqueIPs.length; i += GEOIP_CONCURRENCY) {
-    const batch = uniqueIPs.slice(i, i + GEOIP_CONCURRENCY);
-    await Promise.all(batch.map(ip => getGeoData(ip)));
+
+  // ==================================================
+  // 13. 分批并发查询
+  // ==================================================
+
+  for (
+    let i = 0;
+    i < uniqueIPs.length;
+    i += GEOIP_CONCURRENCY
+  ) {
+
+    const batch = uniqueIPs.slice(
+      i,
+      i + GEOIP_CONCURRENCY
+    );
+
+    await Promise.all(
+      batch.map(ip => getGeoData(ip))
+    );
   }
 
 
-  // ==================== 12. 生成基础名称 ====================
+  // ==================================================
+  // 14. 生成基础名称
+  // ==================================================
 
   const namedProxies = filteredProxies.map(p => {
-    const decodedName = decodeURIComponentSafe(p.name || "");
 
+    const decodedName = cleanText(p.name || "");
+
+    // 从名称、SNI、Host 等字段收集地区识别信息。
     const text = lower([
       decodedName,
       p.server,
       p.sni,
-      p.host
+      p.host,
+      p.servername,
+      p.peer
     ].join(" "));
 
-    const serverIP = normalizeIP(p.server || "");
+    // 正确提取 server IP。
+    const serverIP = extractServerIP(
+      p.server || ""
+    );
+
+    // GeoIP 数据。
     const geoData = serverIP
       ? (geoipCache.get(serverIP) || null)
       : null;
 
-    // GeoIP 返回的 flag.emoji 优先；备用接口根据 country_code 动态生成。
-    const geoFlag = geoData && geoData.flag
-      ? geoData.flag
+    // 节点名称。
+    const nodeName = extractNodeName(p);
+
+    // 国家代码后缀识别。
+    const suffixCode = detectCountryCodeSuffix(
+      nodeName
+    );
+
+    const suffixFlag = suffixCode
+      ? countryCodeToFlag(suffixCode)
       : "";
 
-    // 两个 GeoIP 接口均失败时，回退原有关键词识别。
+    // 名称关键词识别。
     const fallbackRegion = detectRegion(text);
-    const fallbackFlag = FLAG_MAP.get(fallbackRegion) || "🌍";
-    const flag = geoFlag || fallbackFlag;
 
-    // 提取 # 后至第一个 - 之间的节点名称。
-    const nodeName = extractNodeName(p.name);
+    const fallbackFlag =
+      FLAG_MAP.get(fallbackRegion) || "🌍";
 
-    // 协议类型。
+    /**
+     * 地区优先级：
+     *
+     * 1. GeoIP 查询结果
+     * 2. 节点名称 ISO 国家代码后缀
+     * 3. 原有地区关键词
+     */
+
+    const flag =
+      (geoData && geoData.flag) ||
+      suffixFlag ||
+      fallbackFlag;
+
+    // 协议识别。
     const feature = detectFeature(p);
 
-    // 最终基础格式：国旗 自建丨节点名称 丨 协议。
-    const baseName = `${flag} 自建丨${nodeName} 丨 ${feature}`;
+    // 最终名称。
+    const baseName =
+      `${flag} 自建丨${nodeName} 丨 ${feature}`;
 
-    return { proxy: p, baseName };
+    console.log(
+      `[Rename] ${p.name || "Unknown"} -> ${baseName} | IP: ${serverIP || "Domain"} | GeoIP: ${geoData ? geoData.countryCode : "Unavailable"}`
+    );
+
+    return {
+      proxy: p,
+      baseName
+    };
   });
 
 
-  // ==================== 13. 重名自动编号 ====================
+  // ==================================================
+  // 15. 重名自动编号
+  // ==================================================
 
   const nameCounts = new Map();
 
   for (const item of namedProxies) {
+
     nameCounts.set(
       item.baseName,
       (nameCounts.get(item.baseName) || 0) + 1
@@ -692,24 +1466,37 @@ async function operator(proxies = [], targetPlatform, context) {
   }
 
   const nameIndex = new Map();
+
   const usedNames = new Set();
 
   return namedProxies.map(({ proxy, baseName }) => {
+
     const total = nameCounts.get(baseName) || 1;
+
     let finalName = baseName;
 
     if (total > 1) {
-      let idx = (nameIndex.get(baseName) || 0) + 1;
+
+      let idx =
+        (nameIndex.get(baseName) || 0) + 1;
+
       nameIndex.set(baseName, idx);
 
-      finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+      finalName =
+        `${baseName} ${String(idx).padStart(2, "0")}`;
 
       while (usedNames.has(finalName)) {
+
         idx += 1;
+
         nameIndex.set(baseName, idx);
-        finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+
+        finalName =
+          `${baseName} ${String(idx).padStart(2, "0")}`;
       }
+
     } else if (usedNames.has(finalName)) {
+
       let idx = 2;
 
       while (
@@ -720,18 +1507,23 @@ async function operator(proxies = [], targetPlatform, context) {
         idx += 1;
       }
 
-      finalName = `${baseName} ${String(idx).padStart(2, "0")}`;
+      finalName =
+        `${baseName} ${String(idx).padStart(2, "0")}`;
     }
 
     usedNames.add(finalName);
+
     proxy.name = finalName;
+
     return proxy;
   });
 }
 
 
-// ==================== 14. 加载日志 ====================
+// ==================================================
+// 16. 加载日志
+// ==================================================
 
 console.log(
-  "Ultimate Sub-Store Rename Script（IPWho.is 主查询 + IP.SB 备用 GeoIP 版）加载完成"
+  "Ultimate Sub-Store Rename Script（IPWho.is 主查询 + IP.SB 备用 GeoIP IPv4/IPv6 修复版）加载完成"
 );
