@@ -8,7 +8,7 @@
  * 4. AdGuard Home 联动与加密 DoH 备路
  * 5. 国家/地区从 countries.dev 在线获取，Sub-Store 持久化缓存
  * 6. 国家地区分组采用 ISO 两位代码 + 中文名称
- * 7. 根据 ISO 代码生成国旗 Emoji 匹配及旗帜图片
+ * 7. 根据 ISO 代码生成国旗 Emoji 匹配；国家分组图标使用 Koolson/Qure IconSet（Color 主题）
  * 8. 家宽住宅独立测速，排在默认节点之后、广告过滤之前
  * 9. 备用节点动态聚合所有国家/地区测速组
  */
@@ -518,26 +518,35 @@ function getChineseTranslation(translations) {
   return ''
 }
 
+// 国家/地区图标统一使用 Koolson/Qure IconSet（Color 主题）。
+// https://github.com/Koolson/Qure
+// 说明：
+// - GB 在 Qure 中文件名为 UK.png（非 ISO 标准，Qure 沿用惯用称呼）；
+// - XK（科索沃）等 Qure 未收录的国家回退到 World_Map.png；
+// - Qure 的 LA.png 是「洛杉矶」而非老挝，故 LA 不做映射，同样回退 World_Map.png；
+// - 其余已收录国家使用全名文件（Hong_Kong.png / United_States.png 等），完整清单见 QURE_COUNTRY_ICONS。
+const QURE_ICON_BASE =
+  'https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color'
+
+const QURE_COUNTRY_ICONS = {
+  AR: 'Argentina.png', AU: 'Australia.png', BR: 'Brazil.png',
+  CA: 'Canada.png', CN: 'China.png', DE: 'Germany.png',
+  EG: 'Egypt.png', FI: 'Finland.png', FR: 'France.png',
+  GB: 'UK.png', HK: 'Hong_Kong.png', IN: 'India.png',
+  JP: 'Japan.png', KR: 'Korea.png', MO: 'Macao.png',
+  MY: 'Malaysia.png', PH: 'Philippines.png', RU: 'Russia.png',
+  SG: 'Singapore.png', TH: 'Thailand.png', TR: 'Turkey.png',
+  TW: 'Taiwan.png', UA: 'Ukraine.png', US: 'United_States.png'
+}
+
 function getRegionIcon(record, code) {
-  const candidates = [
-    record?.flags?.png,
-    record?.flags?.svg
-  ]
+  const upperCode = String(code || '').toUpperCase()
+  const fileName = QURE_COUNTRY_ICONS[upperCode]
 
-  if (
-    typeof record?.flag === 'string' &&
-    /^https?:\/\//i.test(record.flag)
-  ) {
-    candidates.push(record.flag)
-  }
+  if (fileName) return `${QURE_ICON_BASE}/${fileName}`
 
-  const imageUrl = candidates.find((value) =>
-    typeof value === 'string' &&
-    /^https?:\/\//i.test(value)
-  )
-
-  return imageUrl ||
-    `https://flagcdn.com/w80/${String(code).toLowerCase()}.png`
+  // Qure 未收录的国家（如 XK 科索沃、LA 老挝）统一使用世界地图图标。
+  return `${QURE_ICON_BASE}/World_Map.png`
 }
 
 function buildRegionDefinition(record) {
@@ -1418,8 +1427,7 @@ function main(config) {
         name: region.name,
         type: 'url-test',
         tolerance: 0,
-        icon: region.icon ||
-          `https://flagcdn.com/w80/${region.code.toLowerCase()}.png`
+        icon: region.icon || getRegionIcon(null, region.code)
       }
 
       if (localNodes.length > 0) {
@@ -1547,7 +1555,7 @@ function main(config) {
       name: '家宽住宅',
       type: 'url-test',
       tolerance: 0,
-      icon: 'https://raw.githubusercontent.com/Orz-3/mini/master/Color/China.png'
+      icon: 'https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/China.png'
     }
 
     if (localResidentialNames.length > 0) {
