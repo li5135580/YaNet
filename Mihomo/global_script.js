@@ -22,6 +22,10 @@ function stringToArray(val) {
     .filter((item) => item.length > 0)
 }
 
+// 订阅 URL 校验（唯一入口，前置统计与 Provider 创建共用，大小写一致）
+const isValidHttpUrl = (value) =>
+  typeof value === 'string' && /^https?:\/\//i.test(value.trim())
+
 // ==========================================
 // ⚙️ 1. 静态与核心配置区域
 // ==========================================
@@ -60,55 +64,62 @@ const _chinaIpDns =
   '223.5.5.5;119.29.29.29'
 
 /**
+ * 所有参数的默认值（单一事实源）。
+ * $arguments 缺失时的兜底对象与各变量 ?? 兜底都从这里读取，
+ * 避免两处默认值不一致（checkInterval/lazy 曾出现 900/300、true/false 分歧）。
+ */
+const DEFAULT_ARGS = {
+  enable: true,
+  ruleSet: 'all',
+  regionSet: 'all',
+  excludeHighPercentage: true,
+  globalRatioLimit: 2,
+  skipIps: _skipIps,
+  defaultDNS: _chinaIpDns,
+  directDNS: _chinaIpDns,
+  chinaDNS: _chinaDohDns,
+  allowLan: false,
+  ipv6: true,
+  logLevel: 'error',
+  githubProxy: 'https://ghfast.top/',
+  subscriptions: _proxyProviders,
+
+  checkInterval: 900,
+  lazy: true,
+
+  enablePrimaryNode: true,
+
+  enableAdguardHome: true,
+  adguardHomeDNS: '192.168.10.1:5335'
+}
+
+/**
  * 整个脚本的总开关与核心变量
  */
 const args =
   typeof $arguments !== 'undefined'
     ? $arguments
-    : {
-        enable: true,
-        ruleSet: 'all',
-        regionSet: 'all',
-        excludeHighPercentage: true,
-        globalRatioLimit: 2,
-        skipIps: _skipIps,
-        defaultDNS: _chinaIpDns,
-        directDNS: _chinaIpDns,
-        chinaDNS: _chinaDohDns,
-        allowLan: false,
-        ipv6: true,
-        logLevel: 'error',
-        githubProxy: 'https://ghfast.top/',
-        subscriptions: _proxyProviders,
+    : DEFAULT_ARGS
 
-        checkInterval: 900,
-        lazy: true,
-
-        enablePrimaryNode: true,
-
-        enableAdguardHome: true,
-        adguardHomeDNS: '192.168.10.1:5335',
-      }
-
-let enable = args.enable ?? true
-let ruleSet = args.ruleSet ?? 'all'
-let regionSet = args.regionSet ?? 'all'
-let excludeHighPercentage = args.excludeHighPercentage ?? true
-let globalRatioLimit = args.globalRatioLimit ?? 2
-let skipIps = args.skipIps ?? _skipIps
-let defaultDNS = args.defaultDNS ?? _chinaIpDns
-let directDNS = args.directDNS ?? _chinaIpDns
-let chinaDNS = args.chinaDNS ?? _chinaDohDns
-let allowLan = args.allowLan ?? false
-let ipv6 = args.ipv6 ?? true
-let logLevel = args.logLevel ?? 'error'
-let githubProxy = args.githubProxy ?? 'https://ghfast.top/'
-let subscriptions = args.subscriptions ?? _proxyProviders
-let checkInterval = args.checkInterval ?? 300
-let lazy = args.lazy ?? false
-let enablePrimaryNode = args.enablePrimaryNode ?? true
-let enableAdguardHome = args.enableAdguardHome ?? true
-let adguardHomeDNS = args.adguardHomeDNS ?? '192.168.10.1:5335'
+let enable = args.enable ?? DEFAULT_ARGS.enable
+let ruleSet = args.ruleSet ?? DEFAULT_ARGS.ruleSet
+let regionSet = args.regionSet ?? DEFAULT_ARGS.regionSet
+let excludeHighPercentage = args.excludeHighPercentage ?? DEFAULT_ARGS.excludeHighPercentage
+let globalRatioLimit = args.globalRatioLimit ?? DEFAULT_ARGS.globalRatioLimit
+let skipIps = args.skipIps ?? DEFAULT_ARGS.skipIps
+let defaultDNS = args.defaultDNS ?? DEFAULT_ARGS.defaultDNS
+let directDNS = args.directDNS ?? DEFAULT_ARGS.directDNS
+let chinaDNS = args.chinaDNS ?? DEFAULT_ARGS.chinaDNS
+let allowLan = args.allowLan ?? DEFAULT_ARGS.allowLan
+let ipv6 = args.ipv6 ?? DEFAULT_ARGS.ipv6
+let logLevel = args.logLevel ?? DEFAULT_ARGS.logLevel
+let githubProxy = args.githubProxy ?? DEFAULT_ARGS.githubProxy
+let subscriptions = args.subscriptions ?? DEFAULT_ARGS.subscriptions
+let checkInterval = args.checkInterval ?? DEFAULT_ARGS.checkInterval
+let lazy = args.lazy ?? DEFAULT_ARGS.lazy
+let enablePrimaryNode = args.enablePrimaryNode ?? DEFAULT_ARGS.enablePrimaryNode
+let enableAdguardHome = args.enableAdguardHome ?? DEFAULT_ARGS.enableAdguardHome
+let adguardHomeDNS = args.adguardHomeDNS ?? DEFAULT_ARGS.adguardHomeDNS
 
 const residentialFilter = String(
   args.residentialFilter ??
@@ -145,21 +156,26 @@ let ruleOptions = {
   games: true,
 }
 
-if (ruleSet === 'all') {
+// ruleSet 语义：'all' 全开；显式列表（数组或分号字符串）为白名单——
+// 先全部关闭，再启用指定项；空/缺省保持 ruleOptions 默认。
+const ruleSetList = stringToArray(ruleSet)
+
+if (ruleSet === 'all' || ruleSetList.includes('all')) {
   Object.keys(ruleOptions).forEach((key) => (ruleOptions[key] = true))
-} else if (typeof ruleSet === 'string') {
-  ruleSet
-    .split(';')
-    .map((s) => s.trim())
-    .forEach((key) => {
-      if (Object.prototype.hasOwnProperty.call(ruleOptions, key)) {
-        ruleOptions[key] = true
-      }
-    })
+} else if (ruleSetList.length > 0) {
+  Object.keys(ruleOptions).forEach((key) => (ruleOptions[key] = false))
+
+  ruleSetList.forEach((key) => {
+    if (Object.prototype.hasOwnProperty.call(ruleOptions, key)) {
+      ruleOptions[key] = true
+    } else {
+      console.log(`[RULESET] 未知的规则集名称：${key}`)
+    }
+  })
 }
 
-// 局域网直连前置
-const rules = [
+// 局域网直连前置（基础规则在 main() 内每次全新创建，避免多次执行累积）
+const BASE_RULES = [
   'PROCESS-NAME-REGEX,(?i).*cloudflared.*,直连',
   'GEOSITE,private,直连'
 ]
@@ -578,7 +594,7 @@ const QURE_COUNTRY_ICONS = {
   TW: 'Taiwan.png', UA: 'Ukraine.png', US: 'United_States.png'
 }
 
-function getRegionIcon(record, code) {
+function getRegionIcon(code) {
   const upperCode = String(code || '').toUpperCase()
   const fileName = QURE_COUNTRY_ICONS[upperCode]
 
@@ -689,7 +705,7 @@ function buildRegionDefinition(record) {
     regex: new RegExp(patterns.join('|'), 'i'),
     // 不使用 (?i)，避免 Sub-Store 预览器用 JS RegExp 编译失败。
     filter: makePortableCaseInsensitivePattern(`(?:${patterns.join('|')})`),
-    icon: getRegionIcon(record, code)
+    icon: getRegionIcon(code)
   }
 }
 
@@ -735,9 +751,9 @@ const dnsConfig = {
   listen: ipv6 ? ':53' : '0.0.0.0:53',
   ipv6: ipv6,
 
-  'independent-cache': true,
-  'cache-size': 8192,
-  'fallback-cache': false,
+  // 注：mihomo 内核无 independent-cache/fallback-cache/cache-size 字段
+  // （见 config.go RawDNS，缓存容量字段为 cache-max-size，默认 4096）
+  'cache-max-size': 8192,
 
   'log-level': logLevel,
   'prefer-h3': false,
@@ -753,7 +769,6 @@ const dnsConfig = {
   'fake-ip-filter': [
     '*.lan',
     '*.local',
-    '*.market.xiaomi.com',
     'localhost.ptlogin2.qq.com',
     'localhost.sec.qq.com',
     '+.msftconnecttest.com',
@@ -805,15 +820,8 @@ const groupBaseOption = {
   hidden: false,
 }
 
-const ruleProviders = {
-  applications: {
-    ...ruleProviderCommon,
-    behavior: 'classical',
-    format: 'text',
-    url: `${githubProxy}https://github.com/DustinWin/ruleset_geodata/raw/refs/heads/mihomo-ruleset/applications.list`,
-    path: './ruleset/DustinWin/applications.list',
-  },
-}
+// 注：原 applications Provider 无任何规则引用，已删除；
+// ruleProviders 改为在 main() 内每次全新创建，避免重复执行累积。
 
 const multiplierRegex =
   /(?:倍率[ :]*|(?:^|[\s\-_\[\]()])[xX✕✖⨉])\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:倍率|倍|[xX✕✖⨉](?:$|[\s\-_\[\]()]))/
@@ -1167,23 +1175,31 @@ const serviceConfigs = [
 function main(config) {
   if (!enable) return config
 
-  config.proxies = config?.proxies || []
+  // 每次执行全新创建规则数组，避免模块级共享状态在多次执行间累积
+  const rules = [...BASE_RULES]
+  const ruleProviders = {}
+
+  config = config && typeof config === 'object' ? config : {}
+  config.proxies = Array.isArray(config?.proxies) ? config.proxies : []
 
   const proxies = config.proxies
   const proxyCount = proxies.length
 
   const proxyProviderCount =
-    typeof config?.['proxy-providers'] === 'object'
+    config['proxy-providers'] &&
+    typeof config['proxy-providers'] === 'object' &&
+    !Array.isArray(config['proxy-providers'])
       ? Object.keys(config['proxy-providers']).length
       : 0
 
   const configuredSubscriptionCount =
-    subscriptions && typeof subscriptions === 'object'
+    subscriptions &&
+    typeof subscriptions === 'object' &&
+    !Array.isArray(subscriptions)
       ? Object.values(subscriptions).filter(
           (item) =>
             item &&
-            typeof item.url === 'string' &&
-            /^https?:\/\//i.test(item.url)
+            isValidHttpUrl(item.url)
         ).length
       : 0
 
@@ -1291,35 +1307,41 @@ function main(config) {
   config['proxy-providers'] = config['proxy-providers'] || {}
   const providerKeys = Object.keys(config['proxy-providers'])
 
-  if (typeof subscriptions === 'object' && subscriptions !== null) {
+  if (
+    typeof subscriptions === 'object' &&
+    subscriptions !== null &&
+    !Array.isArray(subscriptions)
+  ) {
     const entries = Object.entries(subscriptions).filter(([, cfg]) => {
       const url = cfg && cfg.url
-      return url && typeof url === 'string' && /^https?:\/\//.test(url)
+      return isValidHttpUrl(url)
     })
 
     if (entries.length > 0) {
-      config['proxy-providers'] = config['proxy-providers'] || {}
-
       entries.forEach(([key, cfg]) => {
         if (!providerKeys.includes(key)) {
           providerKeys.push(key)
         }
 
+        // 以订阅条目自身配置为底，脚本只补齐负责的字段，
+        // 用户传入的 path/header/proxy/size-limit/override 等字段不再丢失
         const provider = {
+          ...cfg,
           type: cfg.type || 'http',
           url: cfg.url,
           interval: cfg.interval || 86400,
           'health-check': {
+            // 健康检查仅在用户未自定义时补默认值，不覆盖已有配置
             enable: true,
             url: 'https://www.gstatic.com/generate_204',
-            interval: checkInterval
-          },
+            interval: checkInterval,
+            ...(cfg['health-check'] || {})
+          }
         }
 
-        if (cfg.override && cfg.override['additional-prefix']) {
-          provider.override = {
-            'additional-prefix': cfg.override['additional-prefix']
-          }
+        // 字段级合并 override，保留 additional-suffix 等其他覆写项
+        if (cfg.override && typeof cfg.override === 'object') {
+          provider.override = { ...cfg.override }
         }
 
         config['proxy-providers'][key] = provider
@@ -1466,7 +1488,7 @@ function main(config) {
         name: region.name,
         type: 'url-test',
         tolerance: 0,
-        icon: region.icon || getRegionIcon(null, region.code)
+        icon: region.icon || getRegionIcon(region.code)
       }
 
       if (localNodes.length > 0) {
@@ -1648,8 +1670,6 @@ function main(config) {
         ...(hasOtherNodes ? ['其他节点'] : []),
         '直连'
       ]
-
-      svc._isStrictRegion = false
     } else {
       groupProxies = [
         '默认节点',
@@ -1673,7 +1693,9 @@ function main(config) {
       group.url = svc.url
     }
 
-    if (hasProviders) {
+    // reject 拦截组保持候选范围（REJECT/直连/主备组），不挂订阅 Provider，
+    // 避免普通节点混入广告/拦截策略组
+    if (hasProviders && !svc.reject) {
       group.use = providerKeys
     }
 
@@ -1753,13 +1775,10 @@ function main(config) {
 // 使用 async operator，先获取在线国家/地区数据库，再生成 YAML。
 // ==========================================
 async function operator(input) {
-  // 代理列表形态无法据此生成整份配置，交给 Sub-Store 其他运行路径。
+  // 代理列表形态无法据此生成整份配置，原样透传给 Sub-Store 其他处理环节
+  // （不再 throw：抛错会让本次操作整体失败，而不是跳过当前脚本）
   if (Array.isArray(input)) {
-    throw new Error('$content is not defined')
-  }
-
-  if (enable) {
-    await loadRegionDefinitions()
+    return input
   }
 
   if (input && (input.$files || input.$content)) {
@@ -1771,6 +1790,11 @@ async function operator(input) {
         $file && $file.type
       )
     ) {
+      // 仅在真正需要生成 Mihomo 配置时才加载在线地区数据库，
+      // 避免无关文件类型也发起网络请求
+      if (enable) {
+        await loadRegionDefinitions()
+      }
       let config
 
       if ($content) {
@@ -1797,5 +1821,9 @@ async function operator(input) {
     }
   }
 
+  // 直接传入配置对象的路径（Sub-Store Mihomo 覆写场景）
+  if (enable) {
+    await loadRegionDefinitions()
+  }
   return main(input || {})
 }
